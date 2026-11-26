@@ -1,4 +1,4 @@
-package com.hpu.selfcammonitor.ui.recordings // 请根据你的实际包名修改
+package com.hpu.selfcammonitor.ui.recordings
 
 import android.content.Intent
 import android.net.Uri
@@ -21,9 +21,14 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.hpu.selfcammonitor.R
 import com.hpu.selfcammonitor.ui.video.VideoListActivity
-import java.io.File
-import java.io.FileInputStream
+import com.hpu.selfcammonitor.utils.DateFolder
+import com.hpu.selfcammonitor.utils.StorageUtil
+import com.hpu.selfcammonitor.utils.VideoItem
+import java.io.InputStream
 
+/**
+ * 录像日期列表（MediaStore 单一数据源）：把 MediaStore 中的录像按天聚合成日期分组。
+ */
 class RecordingsActivity : AppCompatActivity() {
 
     private lateinit var recyclerView: RecyclerView
@@ -36,10 +41,11 @@ class RecordingsActivity : AppCompatActivity() {
     private lateinit var btnExport: Button
     private lateinit var buttonCard: LinearLayout
     private lateinit var btnBack: ImageButton
-    private var folderList: List<File> = emptyList()
-    private var isSelectMode = false
-    private val selectedFolders = mutableSetOf<File>()
     private lateinit var emptyView: LinearLayout
+
+    private var folderList: List<DateFolder> = emptyList()
+    private var isSelectMode = false
+    private val selectedFolders = mutableSetOf<DateFolder>()
 
     private val pickDocumentLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let { exportSelectedFolders(it) }
@@ -59,95 +65,66 @@ class RecordingsActivity : AppCompatActivity() {
         btnExport = findViewById(R.id.btnExport)
         buttonCard = findViewById(R.id.buttonCard)
         emptyView = findViewById(R.id.emptyView)
-        // 绑定返回按钮
         btnBack = findViewById(R.id.btnBack)
-        btnBack.setOnClickListener {
-            if (isSelectMode) {
-                exitSelectMode()
-            } else {
-                finish()
-            }
-        }
+        btnBack.setOnClickListener { if (isSelectMode) exitSelectMode() else finish() }
 
-        loadFolderList()
         setupAdapter()
-
         btnSelectAll.setOnClickListener {
-            if (selectedFolders.size == folderList.size) {
-                selectedFolders.clear()
-            } else {
-                selectedFolders.clear()
-                selectedFolders.addAll(folderList)
-            }
+            if (selectedFolders.size == folderList.size) selectedFolders.clear()
+            else { selectedFolders.clear(); selectedFolders.addAll(folderList) }
             adapter.selectedFolders = selectedFolders
             adapter.notifyDataSetChanged()
             adapter.onSelectionChanged?.invoke(selectedFolders.size)
             updateSelectedCount()
             updateDeleteButton()
         }
-
         btnCancelSelect.setOnClickListener { exitSelectMode() }
         btnDelete.setOnClickListener { deleteSelectedFolders() }
         btnExport.setOnClickListener { if (selectedFolders.isNotEmpty()) showExportFolderSelector() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (isSelectMode) {
-                    exitSelectMode()
-                } else {
-                    finish()
-                }
-            }
+            override fun handleOnBackPressed() { if (isSelectMode) exitSelectMode() else finish() }
         })
     }
 
-    private fun loadFolderList() {
-        val dir = File(getExternalFilesDir(null), "Recordings")
-        folderList = if (dir.exists()) {
-            dir.listFiles()?.filter { it.isDirectory && it.name.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) }
-                ?.sortedByDescending { it.name } ?: emptyList()
-        } else emptyList()
-    }
-
-    private fun setupAdapter() {
-        adapter = FolderAdapter(folderList,
-            onFolderClick = { folder ->
-                // 普通模式：进入视频列表
-                val intent = Intent(this, VideoListActivity::class.java)
-                intent.putExtra("folder_path", folder.absolutePath)
-                startActivity(intent)
-            },
-            onFolderLongClick = { folder ->
-                if (!isSelectMode) {
-                    enterSelectMode(folder)
-                    true
-                } else false
-            }
-        )
-        // 设置选中状态变化回调，更新顶部计数
-        adapter.onSelectionChanged = { count ->
-            runOnUiThread {
-                updateSelectedCount()
-                updateDeleteButton()
-            }
-        }
-        recyclerView.adapter = adapter
+    override fun onResume() {
+        super.onResume()
+        loadFolderList()
+        adapter.updateData(folderList)
         updateFileCountDisplay()
         updateEmptyState()
     }
 
-    // 空状态切换：没有任何录像文件夹时显示占位提示
-    private fun updateEmptyState() {
-        if (folderList.isEmpty()) {
-            emptyView.visibility = View.VISIBLE
-            recyclerView.visibility = View.GONE
-        } else {
-            emptyView.visibility = View.GONE
-            recyclerView.visibility = View.VISIBLE
-        }
+    /** 从 MediaStore 查询所有录像，按日期聚合成 DateFolder */
+    private fun loadFolderList() {
+        val videos = StorageUtil.queryVideos(this)
+        folderList = videos.groupBy { it.dateFolder }
+            .map { (date, items) -> DateFolder(date, items) }
+            .sortedByDescending { it.date }
     }
 
-    private fun enterSelectMode(firstFolder: File) {
+    private fun setupAdapter() {
+        adapter = FolderAdapter(
+            folders = folderList.toMutableList(),
+            onFolderClick = { folder ->
+                val intent = Intent(this, VideoListActivity::class.java)
+                intent.putExtra("date_folder", folder.date)
+                startActivity(intent)
+            },
+            onFolderLongClick = { folder ->
+                if (!isSelectMode) { enterSelectMode(folder); true } else false
+            }
+        )
+        adapter.onSelectionChanged = { runOnUiThread { updateSelectedCount(); updateDeleteButton() } }
+        recyclerView.adapter = adapter
+    }
+
+    private fun updateEmptyState() {
+        emptyView.visibility = if (folderList.isEmpty()) View.VISIBLE else View.GONE
+        recyclerView.visibility = if (folderList.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun enterSelectMode(firstFolder: DateFolder) {
         isSelectMode = true
         selectedFolders.clear()
         selectedFolders.add(firstFolder)
@@ -209,17 +186,21 @@ class RecordingsActivity : AppCompatActivity() {
     private fun deleteSelectedFolders() {
         val toDelete = selectedFolders.toSet()
         if (toDelete.isEmpty()) return
+        val total = toDelete.sumOf { it.count }
         AlertDialog.Builder(this)
             .setTitle("确认删除")
-            .setMessage("删除 ${toDelete.size} 个文件夹及其中的所有视频？")
+            .setMessage("删除 ${toDelete.size} 天的 $total 个视频？系统相册中也会同步消失。")
             .setPositiveButton("删除") { _, _ ->
+                var ok = 0
                 for (folder in toDelete) {
-                    folder.deleteRecursively()
+                    for (video in folder.videos) if (StorageUtil.deleteVideo(this, video.uri)) ok++
                 }
-                loadFolderList()
+                Toast.makeText(this, "已删除 $ok 个视频", Toast.LENGTH_SHORT).show()
                 exitSelectMode()
-                setupAdapter()
+                loadFolderList()
+                adapter.updateData(folderList)
                 updateFileCountDisplay()
+                updateEmptyState()
             }
             .setNegativeButton("取消", null)
             .show()
@@ -228,18 +209,12 @@ class RecordingsActivity : AppCompatActivity() {
     private fun showExportFolderSelector() {
         AlertDialog.Builder(this)
             .setTitle("选择导出位置")
-            .setMessage("将选中的 ${selectedFolders.size} 个文件夹导出到外部存储")
-            .setPositiveButton("选择文件夹") { _, _ ->
-                pickDocumentLauncher.launch(null)
-            }
+            .setMessage("将选中的 ${selectedFolders.size} 天的视频导出到外部存储")
+            .setPositiveButton("选择文件夹") { _, _ -> pickDocumentLauncher.launch(null) }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    /**
-     * 显示不可取消的导出进度对话框（替代已弃用的 ProgressDialog：
-     * 使用 AlertDialog + 不确定进度条 + 提示文本）
-     */
     private fun showExportProgressDialog(message: String): AlertDialog {
         val density = resources.displayMetrics.density
         val progressBar = ProgressBar(this).apply { isIndeterminate = true }
@@ -257,32 +232,15 @@ class RecordingsActivity : AppCompatActivity() {
             addView(progressBar)
             addView(textView)
         }
-        return AlertDialog.Builder(this)
-            .setView(container)
-            .setCancelable(false)
-            .create()
-            .apply { show() }
+        return AlertDialog.Builder(this).setView(container).setCancelable(false).create().apply { show() }
     }
 
-    /**
-     * 导出选中的文件夹（递归复制文件夹内所有 MP4 文件到用户选择的目标目录）
-     */
     private fun exportSelectedFolders(treeUri: Uri) {
         if (selectedFolders.isEmpty()) return
+        val allVideos = selectedFolders.flatMap { it.videos }
+        if (allVideos.isEmpty()) { Toast.makeText(this, "所选日期没有视频", Toast.LENGTH_SHORT).show(); return }
 
-        // 统计所有需要导出的文件（仅 MP4）
-        val allFiles = selectedFolders.flatMap { folder ->
-            folder.walkTopDown()
-                .filter { it.isFile && it.extension.equals("mp4", ignoreCase = true) }
-                .toList()
-        }
-        if (allFiles.isEmpty()) {
-            Toast.makeText(this, "所选文件夹中没有视频文件", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val progress = showExportProgressDialog("正在导出 ${allFiles.size} 个视频...")
-
+        val progress = showExportProgressDialog("正在导出 ${allVideos.size} 个视频...")
         val rootDocument = DocumentFile.fromTreeUri(this, treeUri)
         if (rootDocument == null) {
             progress.dismiss()
@@ -290,91 +248,49 @@ class RecordingsActivity : AppCompatActivity() {
             return
         }
 
-        var totalSuccess = 0
-        val failedFiles = mutableListOf<String>()
-
-        for (sourceFolder in selectedFolders) {
-            // 在目标目录中创建同名子文件夹
-            val targetFolder = rootDocument.findFile(sourceFolder.name) ?: rootDocument.createDirectory(sourceFolder.name)
+        var success = 0
+        val failed = mutableListOf<String>()
+        for (folder in selectedFolders) {
+            val targetFolder = rootDocument.findFile(folder.date) ?: rootDocument.createDirectory(folder.date)
             if (targetFolder == null) {
-                // 创建失败，记录该文件夹下所有文件失败
-                sourceFolder.walkTopDown()
-                    .filter { it.isFile && it.extension.equals("mp4", ignoreCase = true) }
-                    .forEach { failedFiles.add("${sourceFolder.name}/${it.name}") }
+                folder.videos.forEach { failed.add("${folder.date}/${it.name}") }
                 continue
             }
-            // 递归复制文件夹内的视频文件，累加成功数量
-            totalSuccess += copyFolderRecursively(sourceFolder, targetFolder, failedFiles)
-        }
-
-        progress.dismiss()
-        val message = if (failedFiles.isEmpty()) {
-            "成功导出 $totalSuccess 个文件"
-        } else {
-            "成功导出 $totalSuccess 个文件，失败：${failedFiles.joinToString(limit = 5)}"
-        }
-        AlertDialog.Builder(this)
-            .setTitle("导出完成")
-            .setMessage(message)
-            .setPositiveButton("确定") { _, _ -> exitSelectMode() }
-            .show()
-    }
-
-    /**
-     * 递归复制文件夹内的 MP4 文件到目标 DocumentFile 目录，返回成功复制的文件数量
-     */
-    private fun copyFolderRecursively(
-        sourceFolder: File,
-        targetFolder: DocumentFile,
-        failedFiles: MutableList<String>
-    ): Int {
-        var successCount = 0
-        sourceFolder.listFiles()?.forEach { file ->
-            if (file.isDirectory) {
-                // 在目标下创建子目录
-                val subTarget = targetFolder.findFile(file.name) ?: targetFolder.createDirectory(file.name)
-                if (subTarget != null) {
-                    successCount += copyFolderRecursively(file, subTarget, failedFiles)
-                } else {
-                    // 子目录创建失败，记录该子目录下所有文件失败
-                    file.walkTopDown()
-                        .filter { it.isFile && it.extension.equals("mp4", ignoreCase = true) }
-                        .forEach { failedFiles.add("${sourceFolder.name}/${it.name}") }
-                }
-            } else if (file.isFile && file.extension.equals("mp4", ignoreCase = true)) {
-                if (copyFileToDocument(file, targetFolder)) {
-                    successCount++
-                } else {
-                    failedFiles.add("${sourceFolder.name}/${file.name}")
+            for (video in folder.videos) {
+                try {
+                    if (copyUriToDocument(video, targetFolder)) success++ else failed.add("${folder.date}/${video.name}")
+                } catch (e: Exception) {
+                    failed.add("${folder.date}/${video.name}")
                 }
             }
         }
-        return successCount
+        progress.dismiss()
+        val message = if (failed.isEmpty()) "成功导出 $success 个文件"
+        else "成功导出 $success 个文件，失败：${failed.joinToString(limit = 5)}"
+        AlertDialog.Builder(this).setTitle("导出完成").setMessage(message)
+            .setPositiveButton("确定") { _, _ -> exitSelectMode() }.show()
     }
 
-    /**
-     * 复制单个视频文件到指定的 DocumentFile 目录
-     */
-    private fun copyFileToDocument(sourceFile: File, targetDir: DocumentFile): Boolean {
-        // createFile 会立即在用户选定的外部目录落下一个 0 字节文件。
-        // 该目录不在 App 的 Recordings 扫描范围内，一旦留下失败残骸 App 再也看不到、也无从清理
-        // （只能用户自己开文件管理器删），因此每个失败分支都必须回滚目标文件。
-        val destFile = targetDir.createFile("video/mp4", sourceFile.name) ?: return false
+    private fun copyUriToDocument(video: VideoItem, targetDir: DocumentFile): Boolean {
+        val destFile = targetDir.createFile("video/mp4", video.name) ?: return false
         return try {
             val destStream = contentResolver.openOutputStream(destFile.uri)
             if (destStream == null) {
-                // 目标流打不开（URI 权限失效、目标卷不可写）：删掉刚创建的空文件
                 try { destFile.delete() } catch (_: Exception) {}
                 false
             } else {
-                // use 嵌套：源流与目标流在异常路径上也必定及时关闭，不再等 GC
-                FileInputStream(sourceFile).use { src -> destStream.use { dst -> src.copyTo(dst, 8192) } }
-                true
+                val src: InputStream? = contentResolver.openInputStream(video.uri)
+                if (src == null) {
+                    try { destFile.delete() } catch (_: Exception) {}
+                    false
+                } else {
+                    src.use { input -> destStream.use { out -> input.copyTo(out, 8192) } }
+                    true
+                }
             }
         } catch (e: Exception) {
-            // 复制中途失败（目标空间不足、进程被回收等）：删除半截文件，不留残骸
             try { destFile.delete() } catch (_: Exception) {}
-            android.util.Log.e("Export", "复制失败: ${sourceFile.absolutePath}", e)
+            Log.e("Export", "导出失败: ${video.name}", e)
             false
         }
     }

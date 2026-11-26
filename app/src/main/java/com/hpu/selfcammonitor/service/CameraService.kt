@@ -33,7 +33,7 @@ import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
@@ -45,9 +45,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import com.hpu.selfcammonitor.manager.AlertManager
 import com.hpu.selfcammonitor.utils.MJPEGStreamer
-import com.hpu.selfcammonitor.utils.MotionDetector
+import com.hpu.selfcammonitor.utils.HybridDetector
+import com.hpu.selfcammonitor.utils.DetectionResult
+import com.hpu.selfcammonitor.utils.StorageUtil
 import com.hpu.selfcammonitor.ui.MainActivity
-import java.io.File
+import android.net.Uri
+import android.provider.MediaStore
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.text.SimpleDateFormat
@@ -67,12 +70,16 @@ class CameraService : LifecycleService() {
     private lateinit var mjpegStreamer: MJPEGStreamer
     private lateinit var streamServer: StreamServer
 
-    private val motionDetector = MotionDetector()
+    // 混合检测器：帧差预检测 + YOLO 确认
+    // 注意：必须在 onCreate() 中初始化（Service 构造期 this 尚未 attachBaseContext，
+    // 此时 getAssets()==null 会导致 YOLO 模型加载失败、interpreter 永远为 null）
+    private lateinit var hybridDetector: HybridDetector
     private val alertManager = AlertManager()
 
     // 配置项
     private var mjpegEnabled = true
     private var motionAlertEnabled = false  // 运动报警开关（与检测参数共用，独立于录像模式）
+    private var yoloEnabled = true        // YOLO 确认开关
     private var useFrontCamera = false   // 镜头选择：false=后置，true=前置（启动相机时生效）
     private var actualCameraFacing = 0   // 实际绑定的镜头朝向：0=后置，1=前置（回退场景下与配置可能不同）
     private var actualResolution = "--"  // 实际绑定的推流分辨率（回退策略下可能与设置值不同）
@@ -82,8 +89,7 @@ class CameraService : LifecycleService() {
 //    private var recording: Recording? = null
 //    private val isRecording = AtomicBoolean(false)
 
-    // 目录
-    private lateinit var recordDir: File
+    // 目录：录像统一存 MediaStore 公共目录，不再使用 App 私有目录
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -96,6 +102,10 @@ class CameraService : LifecycleService() {
     // 运动录像进行中标志：启停均在主线程串行执行，volatile 保证跨线程可见
     @Volatile
     private var isRecording = false
+
+    // 录像中"首次检测到无运动"的时间戳（0 表示尚未开始计时），用于无运动停止去抖
+    @Volatile
+    private var lastMotionSeenMs = 0L
 
     // 运动录像停止定时器句柄（可取消，防止误停后续新录像）
     private var clipStopRunnable: Runnable? = null
@@ -179,6 +189,9 @@ class CameraService : LifecycleService() {
         const val DEFAULT_MODE = MODE_PREVIEW_ONLY
         const val DEFAULT_MOTION_CLIP_SEC = 10      // 秒
         const val DEFAULT_CONTINUOUS_SEGMENT_SEC = 600 // 10分钟
+
+        // 录像中"持续无运动"多久后停止（去抖，避免帧差单帧抖动导致录像频繁启停）
+        const val MOTION_STOP_DELAY_MS = 1000L
     }
 
     // 待编码帧槽位：分析线程只做覆盖式投递（旧帧被新帧直接替换）。
@@ -199,6 +212,8 @@ class CameraService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // 此时 Context 已 attachBaseContext，getAssets() 可用 —— 在此创建检测器加载 YOLO 模型
+        hybridDetector = HybridDetector(this)
         cameraExecutor = Executors.newSingleThreadExecutor()
         // 单线程编码循环：多线程并发编码无法保证完成顺序，会导致客户端帧乱序（画面回跳）；
         // 配合 pendingEncode 槽位，单线程 + 覆盖式投递天然保序且自带丢帧
@@ -210,11 +225,11 @@ class CameraService : LifecycleService() {
         createNotificationChannel()
         acquireWakeLock()
 
-        recordDir = File(getExternalFilesDir(null), "Recordings")
-        if (!recordDir.exists()) recordDir.mkdirs()
-
         loadSettings()
         startEncodeLoop()
+
+        // 一次性清理旧版本遗留的私有目录录像（已改用 MediaStore 单一数据源，旧录像不迁移）
+        Thread { StorageUtil.cleanupLegacyRecordings(this@CameraService) }.start()
     }
 
     // 编码循环：持续取最新帧做旋转+JPEG 编码并推送。
@@ -262,7 +277,23 @@ class CameraService : LifecycleService() {
 
         // 读取动作灵敏度   设置灵敏度为 20（更敏感），轻微运动即触发录像；设为 80（较迟钝），需大幅度动作才触发。
         val sensitivity = prefs.getInt("sensitivity", 50)
-        motionDetector.setSensitivity(sensitivity)
+        hybridDetector.setMotionSensitivity(sensitivity)
+
+        // YOLO 启用开关
+        yoloEnabled = prefs.getBoolean("yolo_enabled", true)
+
+        // YOLO 目标类别配置（可选，默认检测 person）
+        val targetClassNames = prefs.getString("yolo_target_classes", "person") ?: "person"
+        val targetClassIds = parseTargetClasses(targetClassNames)
+        hybridDetector.setTargetClasses(targetClassIds)
+
+        // YOLO 置信度阈值
+        val confidenceThreshold = prefs.getFloat("yolo_confidence_threshold", 0.5f)
+        hybridDetector.setConfidenceThreshold(confidenceThreshold)
+
+        // YOLO IoU 阈值
+        val iouThreshold = prefs.getFloat("yolo_iou_threshold", 0.45f)
+        hybridDetector.setIouThreshold(iouThreshold)
 
         // 监控时间限制
         monitorStart = prefs.getString("monitor_start", null)
@@ -286,6 +317,23 @@ class CameraService : LifecycleService() {
 
         // 镜头选择（0=后置，1=前置）；与分辨率/帧率一样，启动相机时生效
         useFrontCamera = prefs.getInt("camera_facing", 0) == 1
+    }
+
+    /**
+     * 解析目标类别字符串为类别 ID 集合
+     * 格式："person,cat,dog" 或 "0,15,16"
+     */
+    private fun parseTargetClasses(classString: String): Set<Int> {
+        val classNames = mapOf(
+            "person" to 0, "bird" to 14, "cat" to 15, "dog" to 16,
+            "horse" to 17, "sheep" to 18, "cow" to 19
+        )
+        return classString.split(",").map { it.trim() }.filter { it.isNotBlank() }.mapNotNull { name ->
+            // 尝试按名称查找
+            classNames[name.toLowerCase()]?.let { return@mapNotNull it }
+            // 尝试按数字 ID 解析
+            name.toIntOrNull()?.takeIf { it in 0..79 }
+        }.toSet().ifEmpty { setOf(0) } // 默认至少检测 person
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -351,7 +399,7 @@ class CameraService : LifecycleService() {
             // 报警开关或模式切换后清空检测参考帧：
             // 长时间未跑检测（如连续模式未开报警）后重新启用，首帧与旧参考帧差分会产生假运动
             if (oldMotionAlert != motionAlertEnabled) {
-                motionDetector.reset()
+                hybridDetector.reset()
                 Log.d(TAG, "运动报警开关切换: $oldMotionAlert -> $motionAlertEnabled")
             }
 
@@ -403,6 +451,8 @@ class CameraService : LifecycleService() {
         encodeLoopRunning = false
         synchronized(encodeLock) { encodeLock.notifyAll() }
         encodeExecutor.shutdown()
+        // 关闭混合检测器（释放 TFLite 资源）
+        hybridDetector.close()
         if (wakeLock.isHeld) wakeLock.release()
         try {
             unregisterReceiver(configReceiver)
@@ -521,28 +571,85 @@ class CameraService : LifecycleService() {
                     nextEmitAt = maxOf(nextEmitAt + (1000L / targetFps), now)
                     val frameStartTs = now  // 用于统计整帧处理耗时
 
-                    // 根据录像模式处理
+                    // 根据录像模式处理 - 使用混合检测器（帧差预检测 + YOLO 确认）
                     when (recordMode) {
                         MODE_CONTINUOUS -> {
                             // 连续录像：录像会话因监控时间窗暂停或异常中断时自动恢复
                             maybeResumeContinuousRecording()
-                            // 运动报警（独立开关）：检测管线与运动录像共享同一套参数，
-                            // 检测到运动只报警，不触发录像（本来就在连续录）
+                            // 运动报警（独立开关）：使用混合检测器
                             if (motionAlertEnabled) {
-                                val motion = motionDetector.detectMotion(imageProxy)
-                                if (motion) {
-                                    Log.d(TAG, "连续录像模式下检测到运动")
-                                    alertManager.sendMotionAlert()
+                                if (yoloEnabled) {
+                                    hybridDetector.detect(imageProxy) { hasMotion, detections ->
+                                        Log.d(TAG, "📥 回调[连续]: hasMotion=$hasMotion, detections=${detections.size}, yoloEnabled=$yoloEnabled")
+                                        if (hasMotion && detections.isNotEmpty()) {
+                                            Log.i(TAG, "✅ 连续录像模式下检测到目标: ${detections.joinToString(", ")}")
+                                            alertManager.sendMotionAlert()
+                                        } else if (hasMotion) {
+                                            Log.d(TAG, "连续模式: 有运动待确认目标…")
+                                        }
+                                    }
+                                } else {
+                                    // 仅帧差检测
+                                    val hasMotion = hybridDetector.detectMotionOnly(imageProxy)
+                                    if (hasMotion) {
+                                        Log.d(TAG, "连续录像模式下检测到运动(仅帧差)")
+                                        alertManager.sendMotionAlert()
+                                    }
                                 }
                             }
                         }
                         MODE_MOTION_TRIGGERED -> {
-                            // 运动检测：触发录像；报警由独立开关控制（URL 已配置时才真正发送）
-                            val motion = motionDetector.detectMotion(imageProxy)
-                            if (motion) {
-                                Log.d(TAG, "检测到运动")
-                                if (motionAlertEnabled) alertManager.sendMotionAlert()
-                                startClipRecording()  // 启动短视频录制
+                            // 目标触发录像状态机：
+                            //   未录像 + 有运动 + 有目标 → 开始录像
+                            //   录像中 + 持续无运动(MOTION_STOP_DELAY_MS) → 停止录像
+                            //   录像中 + 达到 motionClipDurationMs → 定时器停止（见 startClipRecording）
+                            if (yoloEnabled) {
+                                hybridDetector.detect(imageProxy) { hasMotion, detections ->
+                                    val hasTarget = detections.isNotEmpty()
+                                    if (!isRecording) {
+                                        if (hasMotion && hasTarget) {
+                                            Log.i(TAG, "✅ 运动+目标确认，开始录像: ${detections.joinToString(", ")}")
+                                            if (motionAlertEnabled) alertManager.sendMotionAlert()
+                                            startClipRecording()
+                                        } else if (hasMotion && !hasTarget) {
+                                            Log.d(TAG, "🔍 有运动待确认目标…")
+                                        }
+                                    } else {
+                                        // 录像中：以帧差结果判断运动是否停止（YOLO 结果有异步延迟，
+                                        // 但每帧帧差都会回调，故用 hasMotion 做实时停止判定）
+                                        if (!hasMotion) {
+                                            val nowMs = System.currentTimeMillis()
+                                            if (lastMotionSeenMs == 0L) lastMotionSeenMs = nowMs
+                                            if (nowMs - lastMotionSeenMs >= MOTION_STOP_DELAY_MS) {
+                                                Log.i(TAG, "⏹️ 持续无运动 ${MOTION_STOP_DELAY_MS}ms，停止录像")
+                                                stopMotionRecordingAsync()
+                                            }
+                                        } else {
+                                            lastMotionSeenMs = 0L  // 仍在运动，重置无运动计时
+                                        }
+                                    }
+                                }
+                            } else {
+                                // 仅帧差检测（YOLO 关闭）：同样遵循 运动开始→无运动停止
+                                val hasMotion = hybridDetector.detectMotionOnly(imageProxy)
+                                if (!isRecording) {
+                                    if (hasMotion) {
+                                        Log.i(TAG, "✅ 检测到运动，开始录像(仅帧差)")
+                                        if (motionAlertEnabled) alertManager.sendMotionAlert()
+                                        startClipRecording()
+                                    }
+                                } else {
+                                    if (!hasMotion) {
+                                        val nowMs = System.currentTimeMillis()
+                                        if (lastMotionSeenMs == 0L) lastMotionSeenMs = nowMs
+                                        if (nowMs - lastMotionSeenMs >= MOTION_STOP_DELAY_MS) {
+                                            Log.i(TAG, "⏹️ 持续无运动 ${MOTION_STOP_DELAY_MS}ms，停止录像(仅帧差)")
+                                            stopMotionRecordingAsync()
+                                        }
+                                    } else {
+                                        lastMotionSeenMs = 0L
+                                    }
+                                }
                             }
                         }
                         MODE_PREVIEW_ONLY -> {
@@ -762,6 +869,14 @@ class CameraService : LifecycleService() {
     val hudWithinWindow: Boolean
         get() = isWithinTimeWindow()
 
+    /** 混合检测器最后检测结果 */
+    val hudLastDetections: List<DetectionResult>
+        get() = hybridDetector.getLastDetections()
+
+    /** YOLO 是否正在检测中 */
+    val hudYoloBusy: Boolean
+        get() = hybridDetector.isYoloBusy
+
     private fun isWithinTimeWindow(): Boolean {
         // 空白值（null 或空字符串）视为无限制，全天监控
         val start = monitorStart?.takeIf { it.isNotBlank() } ?: return true
@@ -803,10 +918,11 @@ class CameraService : LifecycleService() {
                 Log.w(TAG, "startClipRecording: videoCapture 为 null，无法开始录像")
                 return@post
             }
-            val dailyDir = getDailyRecordDir()
-            val fileName = "motion_${System.currentTimeMillis()}.mp4"
-            val file = File(dailyDir, fileName)
-            val outputOptions = FileOutputOptions.Builder(file).build()
+            val fileName = StorageUtil.makeFileName("motion")
+            val values = StorageUtil.buildContentValues(fileName)
+            val outputOptions = MediaStoreOutputOptions.Builder(
+                contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            ).setContentValues(values).build()
             // 代数计数：本段录像的"身份证"，迟到的旧会话事件凭此失效
             val gen = ++clipGeneration
 
@@ -825,21 +941,27 @@ class CameraService : LifecycleService() {
                 .start(ContextCompat.getMainExecutor(this)) { recordEvent ->
                     when (recordEvent) {
                         is VideoRecordEvent.Start -> {
-                            Log.d(TAG, "运动录像开始（含音频）: ${file.name}")
+                            Log.d(TAG, "运动录像开始（含音频）: $fileName")
                         }
                         is VideoRecordEvent.Finalize -> {
                             // 仅处理当前代的事件，防止迟到的旧会话 Finalize 误清新会话状态
                             if (gen == clipGeneration) {
                                 isRecording = false
+                                val uri = StorageUtil.findUriByFileName(this, fileName)
                                 if (recordEvent.error != 0) {
-                                    // 录制失败（如磁盘已满）：删除损坏的空文件，避免出现在录像列表
-                                    if (!file.exists() || file.length() < 4096) {
-                                        try { file.delete() } catch (_: Exception) {}
-                                    }
-                                    Log.e(TAG, "运动录像失败: ${file.name}, error=${recordEvent.error}")
+                                    // 录制失败：删除 MediaStore 中的空记录
+                                    if (uri != null) StorageUtil.deletePending(this, uri)
+                                    Log.e(TAG, "运动录像失败: $fileName, error=${recordEvent.error}")
                                     notifyRecordError()  // 通知主界面"录像存储"标红
                                 } else {
-                                    Log.d(TAG, "运动录像完成: ${file.name}")
+                                    // 清除 IS_PENDING，使视频在相册可见
+                                    if (uri != null) {
+                                        StorageUtil.markPendingComplete(this, uri)
+                                        StorageUtil.updateDuration(this, uri)
+                                    } else {
+                                        Log.w(TAG, "运动录像完成但未查到 Uri: $fileName")
+                                    }
+                                    Log.d(TAG, "运动录像完成: $fileName, uri=$uri")
                                 }
                             }
                         }
@@ -848,6 +970,8 @@ class CameraService : LifecycleService() {
             recording = pending
             // 同步置位，闭紧「检查-置位」窗口，防止运动连续触发时重复创建录制会话
             isRecording = true
+            // 录像刚开始：重置无运动去抖计时，避免沿用上一段的残留值导致刚开就停
+            lastMotionSeenMs = 0L
 
             // 取消旧的停止定时器（若前一段录像被提前停止），避免误停本次录像
             clipStopRunnable?.let { handler.removeCallbacks(it) }
@@ -874,14 +998,6 @@ class CameraService : LifecycleService() {
         continuousRecording = true
         startNewContinuousSegment()
     }
-    //获取当前日期文件夹
-    private fun getDailyRecordDir(): File {
-        val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-        val dailyDir = File(recordDir, dateStr)
-        if (!dailyDir.exists()) dailyDir.mkdirs()
-        return dailyDir
-    }
-
     /**
      * 开始一个新的连续录像分段文件
      */
@@ -899,10 +1015,11 @@ class CameraService : LifecycleService() {
             return
         }
 
-        val dailyDir = getDailyRecordDir()
-        val fileName = "video_${System.currentTimeMillis()}.mp4"
-        val file = File(dailyDir, fileName)
-        val outputOptions = FileOutputOptions.Builder(file).build()
+        val fileName = StorageUtil.makeFileName("video")
+        val values = StorageUtil.buildContentValues(fileName)
+        val outputOptions = MediaStoreOutputOptions.Builder(
+            contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        ).setContentValues(values).build()
 
         val pending = vc.output
             .prepareRecording(this, outputOptions)
@@ -915,23 +1032,29 @@ class CameraService : LifecycleService() {
             .start(ContextCompat.getMainExecutor(this)) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
-                        Log.d(TAG, "连续录像分段开始: ${file.name}")
+                        Log.d(TAG, "连续录像分段开始: $fileName")
                     }
                     is VideoRecordEvent.Finalize -> {
+                        val uri = StorageUtil.findUriByFileName(this, fileName)
                         if (event.error != 0) {
-                            // 写入失败（如磁盘已满）：删除损坏文件并停止录像循环，
+                            // 写入失败：删除 MediaStore 空记录并停止录像循环，
                             // 避免无限失败重试占用 CPU（原实现无论成败都开下一段）
-                            if (!file.exists() || file.length() < 4096) {
-                                try { file.delete() } catch (_: Exception) {}
-                            }
-                            Log.e(TAG, "连续录像分段失败: ${file.name}, error=${event.error}")
+                            if (uri != null) StorageUtil.deletePending(this, uri)
+                            Log.e(TAG, "连续录像分段失败: $fileName, error=${event.error}")
                             continuousRecording = false
                             currentSegmentRecording = null
                             segmentRotateRunnable?.let { continuousSegmentHandler.removeCallbacks(it) }
                             segmentRotateRunnable = null
                             showRecordError("录像出错已停止（错误码 ${event.error}），请检查存储空间")
                         } else {
-                            Log.d(TAG, "连续录像分段完成: ${file.name}")
+                            // 清除 IS_PENDING，写入时长，使分段在相册可见
+                            if (uri != null) {
+                                StorageUtil.markPendingComplete(this, uri)
+                                StorageUtil.updateDuration(this, uri)
+                            } else {
+                                Log.w(TAG, "连续录像分段完成但未查到 Uri: $fileName")
+                            }
+                            Log.d(TAG, "连续录像分段完成: $fileName, uri=$uri")
                             // 分段结束后，若仍处于连续录像模式且在监控时段内，启动下一段
                             // （非监控时段由分析线程在时段恢复后自动续录）
                             if (recordMode == MODE_CONTINUOUS && continuousRecording && isWithinTimeWindow()) {
@@ -999,6 +1122,15 @@ class CameraService : LifecycleService() {
         recording?.stop()
         recording = null
         isRecording = false
+        lastMotionSeenMs = 0L
+    }
+
+    /**
+     * 从相机分析线程请求停止运动录像：录像启停统一在主线程串行执行，
+     * 避免分析线程与 handler 上的 start/stop 交错产生竞态。
+     */
+    private fun stopMotionRecordingAsync() {
+        handler.post { stopMotionRecording() }
     }
 
     private fun getLocalIpAddress(): String {

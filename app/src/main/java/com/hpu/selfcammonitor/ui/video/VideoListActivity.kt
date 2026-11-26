@@ -1,7 +1,6 @@
 package com.hpu.selfcammonitor.ui.video
 
 import android.content.Intent
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
@@ -22,17 +21,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.cardview.widget.CardView
-import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.hpu.selfcammonitor.R
-import java.io.File
-import java.io.FileInputStream
+import com.hpu.selfcammonitor.utils.StorageUtil
+import com.hpu.selfcammonitor.utils.VideoItem
+import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * 录像列表（MediaStore 单一数据源）。
+ * intent 传入 "date_folder"（yyyy-MM-dd）时按日期过滤，否则显示全部。
+ */
 class VideoListActivity : AppCompatActivity() {
 
     private lateinit var recyclerView: RecyclerView
@@ -47,59 +50,44 @@ class VideoListActivity : AppCompatActivity() {
     private lateinit var btnExport: Button
     private lateinit var buttonCard: LinearLayout
 
-    // 搜索相关
     private lateinit var searchBar: CardView
     private lateinit var etSearch: EditText
     private lateinit var btnClearSearch: ImageButton
 
-    // 空状态提示
     private lateinit var emptyView: LinearLayout
     private lateinit var tvEmptyText: TextView
 
-    private var allVideos: List<File> = emptyList()
-    private var currentVideos: List<File> = emptyList()
+    private var allVideos: List<VideoItem> = emptyList()
+    private var currentVideos: List<VideoItem> = emptyList()
     private var isSelectMode = false
-    private val selectedVideos = mutableSetOf<File>()
+    private val selectedVideos = mutableSetOf<VideoItem>()
 
-    // 元数据缓存
-    private var dateTimeMap = HashMap<File, String>()
-    private var durationMap = HashMap<File, String>()
-    private var cachedFilesSignature = 0
-
-    private lateinit var folderPath: String
+    private var dateFolder: String? = null
 
     private val pickDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-        uri?.let { exportSelectedVideos(it) }
-    }
+    ) { uri -> uri?.let { exportSelectedVideos(it) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_video_list)
 
-        folderPath = intent.getStringExtra("folder_path") ?: run {
-            finish()
-            return
-        }
-
+        dateFolder = intent.getStringExtra("date_folder")
         initViews()
-        loadVideos()
         setupAdapter()
         setupListeners()
         setupSearchBar()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (isSelectMode) {
-                    exitSelectMode()
-                } else {
-                    // 注意：这里不能直接调用 super.onBackPressed()
-                    // 需要调用 finish() 或传递给上一个回调
-                    finish()
-                }
+                if (isSelectMode) exitSelectMode() else finish()
             }
         })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        loadVideos()   // 每次回到页面都刷新（录像可能在别处新增/删除）
     }
 
     private fun initViews() {
@@ -114,84 +102,33 @@ class VideoListActivity : AppCompatActivity() {
         btnDelete = findViewById(R.id.btnDelete)
         btnExport = findViewById(R.id.btnExport)
         buttonCard = findViewById(R.id.buttonCard)
-
         searchBar = findViewById(R.id.searchBar)
         etSearch = findViewById(R.id.etSearch)
         btnClearSearch = findViewById(R.id.btnClearSearch)
-
         emptyView = findViewById(R.id.emptyView)
         tvEmptyText = findViewById(R.id.tvEmptyText)
 
-        val folderFile = File(folderPath)
-        tvTitle.text = folderFile.name
+        tvTitle.text = dateFolder ?: "全部录像"
     }
 
     private fun loadVideos() {
-        val folder = File(folderPath)
-        val newFiles = if (folder.exists()) {
-            folder.listFiles()?.filter { it.extension == "mp4" }?.sortedByDescending { it.lastModified() } ?: emptyList()
-        } else emptyList()
-
-        val newSignature = newFiles.hashCode()
-        if (cachedFilesSignature != newSignature) {
-            cachedFilesSignature = newSignature
-            dateTimeMap.clear()
-            durationMap.clear()
-        }
-
-        allVideos = newFiles
-        currentVideos = allVideos
-
-        if (dateTimeMap.isEmpty() || durationMap.isEmpty()) {
-            loadMetadataAsync()
-        }
+        val all = StorageUtil.queryVideos(this)
+        allVideos = if (dateFolder.isNullOrEmpty()) all else all.filter { it.dateFolder == dateFolder }
+        currentVideos = filterBySearch(allVideos, etSearch.text.toString())
+        adapter.updateData(currentVideos)
+        adapter.updateMetadata(buildDateTimeMap(currentVideos), buildDurationMap(currentVideos))
+        updateFileCountDisplay()
         updateEmptyState()
     }
 
-    private fun loadMetadataAsync() {
-        Thread {
-            val newDateTimeMap = HashMap<File, String>()
-            val newDurationMap = HashMap<File, String>()
-            val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-            val retriever = MediaMetadataRetriever()
-
-            for (file in allVideos) {
-                val dateTimeStr = extractDateTimeFromFileName(file.name) ?: sdf.format(Date(file.lastModified()))
-                newDateTimeMap[file] = dateTimeStr
-
-                try {
-                    retriever.setDataSource(file.absolutePath)
-                    val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                    newDurationMap[file] = formatDuration(durationMs)
-                } catch (e: Exception) {
-                    newDurationMap[file] = "未知"
-                }
-            }
-            retriever.release()
-
-            runOnUiThread {
-                dateTimeMap = newDateTimeMap
-                durationMap = newDurationMap
-                adapter?.updateMetadata(dateTimeMap, durationMap)
-            }
-        }.start()
+    /** MediaStore 已带时长/日期，直接格式化，不再用 MediaMetadataRetriever */
+    private fun buildDateTimeMap(items: List<VideoItem>): Map<VideoItem, String> {
+        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        return items.associateWith { sdf.format(Date(it.dateAddedMs)) }
     }
 
-    private fun extractDateTimeFromFileName(fileName: String): String? {
-        // 文件名由 CameraService 生成：
-        //   运动触发录像 motion_<Unix毫秒时间戳>.mp4
-        //   连续录像     video_<Unix毫秒时间戳>.mp4
-        val pattern = Regex("(?:motion|video)_(\\d+)\\.mp4")
-        pattern.find(fileName)?.let {
-            val timestamp = it.groupValues[1].toLongOrNull() ?: return null
-            return try {
-                SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-                    .format(Date(timestamp))
-            } catch (e: Exception) {
-                null
-            }
-        }
-        return null
+    private fun buildDurationMap(items: List<VideoItem>): Map<VideoItem, String> {
+        return items.associateWith { formatDuration(it.durationMs) }
     }
 
     private fun formatDuration(millis: Long): String {
@@ -208,33 +145,14 @@ class VideoListActivity : AppCompatActivity() {
         adapter = VideoAdapter(
             inflater = layoutInflater,
             videos = currentVideos,
-            onVideoPlayClick = { video ->       // 普通模式点击播放
-                if (!isSelectMode) {
-                    playVideo(video)
-                }
-            },
-            onEnterSelectMode = { video ->     // 长按进入多选模式
-                if (!isSelectMode) {
-                    enterSelectMode(video)
-                }
-            }
+            onVideoPlayClick = { video -> if (!isSelectMode) playVideo(video) },
+            onEnterSelectMode = { video -> if (!isSelectMode) enterSelectMode(video) }
         )
-
-        // 设置选中数量变化回调
-        adapter.onSelectionChanged = { count ->
-            runOnUiThread {
-                updateSelectedCount()
-                updateDeleteButton()
-            }
-        }
-
-        // 同步初始状态
+        adapter.onSelectionChanged = { runOnUiThread { updateSelectedCount(); updateDeleteButton() } }
         adapter.isSelectMode = isSelectMode
         adapter.selectedVideos = selectedVideos
-        adapter.updateMetadata(dateTimeMap, durationMap)
-
         recyclerView.adapter = adapter
-        updateFileCountDisplay()
+        loadVideos()
     }
 
     private fun setupSearchBar() {
@@ -242,43 +160,38 @@ class VideoListActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 btnClearSearch.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+                performSearch()
             }
             override fun afterTextChanged(s: Editable?) {}
         })
-
         btnClearSearch.setOnClickListener {
             if (etSearch.text.isNotEmpty()) {
-                // 有文字：清空输入框，并触发搜索（刷新为全部列表）
                 etSearch.text.clear()
-                performSearch()   // 这会重新根据空关键词过滤，显示全部视频
-                // 焦点保留，键盘不隐藏（clear 后焦点会自动保留）
+                performSearch()
             } else {
-                // 无文字：隐藏键盘并清除焦点
                 etSearch.clearFocus()
                 val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
                 imm.hideSoftInputFromWindow(etSearch.windowToken, 0)
             }
         }
-
         etSearch.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                performSearch()
-                true
-            } else false
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) { performSearch(); true } else false
         }
     }
 
-    private fun performSearch() {
-        val keyword = etSearch.text.toString().trim().lowercase()
-        currentVideos = if (keyword.isEmpty()) allVideos
-        else allVideos.filter { it.name.lowercase().contains(keyword) }
-        adapter.updateData(currentVideos)
-        updateFileCountDisplay()
-        updateEmptyState()
-        currentFocus?.clearFocus()
+    private fun filterBySearch(items: List<VideoItem>, raw: String): List<VideoItem> {
+        val keyword = raw.trim().lowercase()
+        return if (keyword.isEmpty()) items else items.filter { it.name.lowercase().contains(keyword) }
     }
 
-    // 空状态切换：无视频/搜索无结果时显示占位提示
+    private fun performSearch() {
+        currentVideos = filterBySearch(allVideos, etSearch.text.toString())
+        adapter.updateData(currentVideos)
+        adapter.updateMetadata(buildDateTimeMap(currentVideos), buildDurationMap(currentVideos))
+        updateFileCountDisplay()
+        updateEmptyState()
+    }
+
     private fun updateEmptyState() {
         if (currentVideos.isEmpty()) {
             emptyView.visibility = View.VISIBLE
@@ -292,34 +205,28 @@ class VideoListActivity : AppCompatActivity() {
 
     private fun setupListeners() {
         btnBack.setOnClickListener { finish() }
-
         btnSelectAll.setOnClickListener {
-            if (selectedVideos.size == currentVideos.size) {
-                selectedVideos.clear()
-            } else {
-                selectedVideos.clear()
-                selectedVideos.addAll(currentVideos)
-            }
+            if (selectedVideos.size == currentVideos.size) selectedVideos.clear()
+            else { selectedVideos.clear(); selectedVideos.addAll(currentVideos) }
             adapter.selectedVideos = selectedVideos
             adapter.onSelectionChanged?.invoke(selectedVideos.size)
             adapter.notifyDataSetChanged()
             updateSelectedCount()
             updateDeleteButton()
         }
-
         btnCancelSelect.setOnClickListener { exitSelectMode() }
         btnDelete.setOnClickListener { deleteSelectedVideos() }
         btnExport.setOnClickListener { if (selectedVideos.isNotEmpty()) showExportSelector() }
     }
 
-    private fun enterSelectMode(firstVideo: File) {
+    private fun enterSelectMode(firstVideo: VideoItem) {
         isSelectMode = true
         selectedVideos.clear()
         selectedVideos.add(firstVideo)
         adapter.isSelectMode = true
         adapter.selectedVideos = selectedVideos
         adapter.onSelectionChanged?.invoke(selectedVideos.size)
-        adapter.notifyDataSetChanged()   // 刷新所有 item 以切换点击模式
+        adapter.notifyDataSetChanged()
         showSelectUI()
         updateSelectedCount()
         updateDeleteButton()
@@ -335,20 +242,9 @@ class VideoListActivity : AppCompatActivity() {
         hideSelectUI()
     }
 
-    private fun toggleSelection(video: File) {
-        if (selectedVideos.contains(video)) selectedVideos.remove(video)
-        else selectedVideos.add(video)
-        adapter.selectedVideos = selectedVideos
-        adapter.notifyDataSetChanged()
-        updateSelectedCount()
-        updateDeleteButton()
-    }
-
     private fun updateSelectedCount() {
-        val count = selectedVideos.size
-        tvSelectedCount.text = "已选 $count 项"
-        // 调试日志
-        Log.d("VideoList", "选中数量: $count")
+        tvSelectedCount.text = "已选 ${selectedVideos.size} 项"
+        Log.d("VideoList", "选中数量: ${selectedVideos.size}")
     }
 
     private fun updateDeleteButton() {
@@ -361,13 +257,10 @@ class VideoListActivity : AppCompatActivity() {
     }
 
     private fun showSelectUI() {
-        // 隐藏普通模式控件
         btnBack.visibility = View.GONE
         tvTitle.visibility = View.GONE
         tvFileCount.visibility = View.GONE
-        // 隐藏搜索栏（新增）
         searchBar.visibility = View.GONE
-        // 显示多选模式控件
         btnSelectAll.visibility = View.VISIBLE
         tvSelectedCount.visibility = View.VISIBLE
         btnCancelSelect.visibility = View.VISIBLE
@@ -376,13 +269,10 @@ class VideoListActivity : AppCompatActivity() {
     }
 
     private fun hideSelectUI() {
-        // 显示普通模式控件
         btnBack.visibility = View.VISIBLE
         tvTitle.visibility = View.VISIBLE
         tvFileCount.visibility = View.VISIBLE
-        // 显示搜索栏（新增）
         searchBar.visibility = View.VISIBLE
-        // 隐藏多选模式控件
         btnSelectAll.visibility = View.GONE
         tvSelectedCount.visibility = View.GONE
         btnCancelSelect.visibility = View.GONE
@@ -391,8 +281,7 @@ class VideoListActivity : AppCompatActivity() {
     }
 
     private fun updateFileCountDisplay() {
-        val count = currentVideos.size
-        tvFileCount.text = "共 $count 个视频"
+        tvFileCount.text = "共 ${currentVideos.size} 个视频"
     }
 
     private fun deleteSelectedVideos() {
@@ -400,18 +289,13 @@ class VideoListActivity : AppCompatActivity() {
         if (toDelete.isEmpty()) return
         AlertDialog.Builder(this)
             .setTitle("确认删除")
-            .setMessage("删除 ${toDelete.size} 个视频？")
+            .setMessage("删除 ${toDelete.size} 个视频？删除后系统相册中的对应视频也会消失。")
             .setPositiveButton("删除") { _, _ ->
-                for (video in toDelete) {
-                    video.delete()
-                }
-                loadVideos()
-                currentVideos = allVideos
+                var ok = 0
+                for (video in toDelete) if (StorageUtil.deleteVideo(this, video.uri)) ok++
+                android.widget.Toast.makeText(this, "已删除 $ok 个视频", android.widget.Toast.LENGTH_SHORT).show()
                 exitSelectMode()
-                adapter.updateData(currentVideos)
-                updateFileCountDisplay()
-                updateEmptyState()
-                loadMetadataAsync()
+                loadVideos()
             }
             .setNegativeButton("取消", null)
             .show()
@@ -421,17 +305,11 @@ class VideoListActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("导出选中视频")
             .setMessage("将 ${selectedVideos.size} 个视频导出到外部存储")
-            .setPositiveButton("选择文件夹") { _, _ ->
-                pickDocumentLauncher.launch(null)
-            }
+            .setPositiveButton("选择文件夹") { _, _ -> pickDocumentLauncher.launch(null) }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    /**
-     * 显示不可取消的导出进度对话框（替代已弃用的 ProgressDialog：
-     * 使用 AlertDialog + 不确定进度条 + 提示文本）
-     */
     private fun showExportProgressDialog(message: String): AlertDialog {
         val density = resources.displayMetrics.density
         val progressBar = ProgressBar(this).apply { isIndeterminate = true }
@@ -449,72 +327,62 @@ class VideoListActivity : AppCompatActivity() {
             addView(progressBar)
             addView(textView)
         }
-        return AlertDialog.Builder(this)
-            .setView(container)
-            .setCancelable(false)
-            .create()
-            .apply { show() }
+        return AlertDialog.Builder(this).setView(container).setCancelable(false).create().apply { show() }
     }
 
     private fun exportSelectedVideos(treeUri: Uri) {
         if (selectedVideos.isEmpty()) return
         val progress = showExportProgressDialog("正在导出 ${selectedVideos.size} 个视频...")
-
         val rootDocument = DocumentFile.fromTreeUri(this, treeUri)
         var successCount = 0
-        val failedFiles = mutableListOf<String>()
-
+        val failed = mutableListOf<String>()
         for (video in selectedVideos) {
             try {
-                if (copyFileToDocument(video, rootDocument)) {
-                    successCount++
-                } else {
-                    failedFiles.add(video.name)
-                }
+                if (copyUriToDocument(video.uri, video.name, rootDocument)) successCount++
+                else failed.add(video.name)
             } catch (e: Exception) {
-                failedFiles.add(video.name)
+                failed.add(video.name)
             }
         }
-
         progress.dismiss()
-        val message = if (failedFiles.isEmpty()) "成功导出 $successCount 个文件"
-        else "成功导出 $successCount 个文件，失败：${failedFiles.joinToString()}"
-        AlertDialog.Builder(this)
-            .setTitle("导出完成")
-            .setMessage(message)
-            .setPositiveButton("确定") { _, _ -> exitSelectMode() }
-            .show()
+        val message = if (failed.isEmpty()) "成功导出 $successCount 个文件"
+        else "成功导出 $successCount 个文件，失败：${failed.joinToString()}"
+        AlertDialog.Builder(this).setTitle("导出完成").setMessage(message)
+            .setPositiveButton("确定") { _, _ -> exitSelectMode() }.show()
     }
 
-    private fun copyFileToDocument(sourceFile: File, rootDocument: DocumentFile?): Boolean {
-        // createFile 会立即在用户选定的外部目录落下一个 0 字节文件。
-        // 该目录不在 App 的 Recordings 扫描范围内，一旦留下失败残骸 App 再也看不到、也无从清理
-        // （只能用户自己开文件管理器删），因此每个失败分支都必须回滚目标文件。
-        val destFile = rootDocument?.createFile("video/mp4", sourceFile.name) ?: return false
+    private fun copyUriToDocument(sourceUri: Uri, fileName: String, rootDocument: DocumentFile?): Boolean {
+        val destFile = rootDocument?.createFile("video/mp4", fileName) ?: return false
         return try {
             val destStream = contentResolver.openOutputStream(destFile.uri)
             if (destStream == null) {
-                // 目标流打不开（URI 权限失效、目标卷不可写）：删掉刚创建的空文件
                 try { destFile.delete() } catch (_: Exception) {}
                 false
             } else {
-                // use 嵌套：源流与目标流在异常路径上也必定及时关闭，不再等 GC
-                FileInputStream(sourceFile).use { src -> destStream.use { dst -> src.copyTo(dst, 8192) } }
-                true
+                val src: InputStream? = contentResolver.openInputStream(sourceUri)
+                if (src == null) {
+                    try { destFile.delete() } catch (_: Exception) {}
+                    false
+                } else {
+                    src.use { input -> destStream.use { out -> input.copyTo(out, 8192) } }
+                    true
+                }
             }
         } catch (e: Exception) {
-            // 复制中途失败（目标空间不足、进程被回收等）：删除半截文件，不留残骸
             try { destFile.delete() } catch (_: Exception) {}
             false
         }
     }
 
-    private fun playVideo(file: File) {
-        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+    private fun playVideo(video: VideoItem) {
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "video/mp4")
+            setDataAndType(video.uri, "video/mp4")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(intent, "播放视频"))
+        try {
+            startActivity(Intent.createChooser(intent, "播放视频"))
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(this, "无法播放：${e.message}", android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 }

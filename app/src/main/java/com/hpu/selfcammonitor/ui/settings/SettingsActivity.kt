@@ -47,6 +47,14 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var spinnerMotionDuration: AutoCompleteTextView
     private lateinit var spinnerContinuousDuration: AutoCompleteTextView
 
+    // YOLO 设置
+    private lateinit var switchYoloEnable: SwitchMaterial
+    private lateinit var seekBarYoloConfidence: SeekBar
+    private lateinit var tvYoloConfidenceValue: TextView
+    private lateinit var seekBarYoloIou: SeekBar
+    private lateinit var tvYoloIouValue: TextView
+    private lateinit var etYoloTargetClasses: EditText
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
@@ -89,6 +97,14 @@ class SettingsActivity : AppCompatActivity() {
                 resources.getStringArray(R.array.continuous_duration_labels)
             )
         )
+
+        // YOLO 设置
+        switchYoloEnable = findViewById(R.id.switchYoloEnable)
+        seekBarYoloConfidence = findViewById(R.id.seekBarYoloConfidence)
+        tvYoloConfidenceValue = findViewById(R.id.tvYoloConfidenceValue)
+        seekBarYoloIou = findViewById(R.id.seekBarYoloIou)
+        tvYoloIouValue = findViewById(R.id.tvYoloIouValue)
+        etYoloTargetClasses = findViewById(R.id.etYoloTargetClasses)
 
         loadSettings()
         setupListeners()
@@ -163,6 +179,16 @@ class SettingsActivity : AppCompatActivity() {
         val continuousLabels = resources.getStringArray(R.array.continuous_duration_labels)
         val continuousIndex = continuousValues.indexOf(continuousSec.toString())
         if (continuousIndex >= 0) spinnerContinuousDuration.setText(continuousLabels[continuousIndex], false)
+
+        // YOLO 设置
+        switchYoloEnable.isChecked = prefs.getBoolean("yolo_enabled", true)
+        val confidence = prefs.getFloat("yolo_confidence_threshold", 0.5f)
+        seekBarYoloConfidence.progress = (confidence * 100).toInt()
+        tvYoloConfidenceValue.text = String.format("%.2f", confidence)
+        val iou = prefs.getFloat("yolo_iou_threshold", 0.45f)
+        seekBarYoloIou.progress = (iou * 100).toInt()
+        tvYoloIouValue.text = String.format("%.2f", iou)
+        etYoloTargetClasses.setText(prefs.getString("yolo_target_classes", "person"))
     }
 
     private fun loadSupportedResolutions(cameraFacing: Int) {
@@ -248,6 +274,38 @@ class SettingsActivity : AppCompatActivity() {
             prefs.edit().putInt("continuous_segment_sec", seconds).apply()
             sendReloadBroadcast()
         }
+
+        // YOLO 设置监听器
+        switchYoloEnable.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean("yolo_enabled", isChecked).apply()
+            sendReloadBroadcast()
+        }
+
+        seekBarYoloConfidence.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                val value = progress / 100f
+                tvYoloConfidenceValue.text = String.format("%.2f", value)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar) {
+                val value = seekBar.progress / 100f
+                prefs.edit().putFloat("yolo_confidence_threshold", value).apply()
+                sendReloadBroadcast()
+            }
+        })
+
+        seekBarYoloIou.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                val value = progress / 100f
+                tvYoloIouValue.text = String.format("%.2f", value)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar) {
+                val value = seekBar.progress / 100f
+                prefs.edit().putFloat("yolo_iou_threshold", value).apply()
+                sendReloadBroadcast()
+            }
+        })
 
         // 监控时间段：点击弹出时间选择器，不允许手动输入
         etStartTime.setOnClickListener { showTimePicker(etStartTime, "选择监控开始时间") }
@@ -341,6 +399,12 @@ class SettingsActivity : AppCompatActivity() {
             switchMotionAlert.isChecked = false
         }
 
+        // YOLO 设置
+        val yoloConfidence = seekBarYoloConfidence.progress / 100f
+        val yoloIou = seekBarYoloIou.progress / 100f
+        val yoloTargetClasses = etYoloTargetClasses.text.toString().trim()
+            .takeIf { it.isNotBlank() } ?: "person"
+
         prefs.edit()
             .putString("resolution", resolution)   // 保存纯字符串
             .putInt("camera_facing", cameraFacing)  // 镜头：0=后置，1=前置
@@ -356,6 +420,11 @@ class SettingsActivity : AppCompatActivity() {
             .putString("http_pass", etPassword.text.toString().trim())
             .putInt("motion_clip_sec", motionSec)
             .putInt("continuous_segment_sec", continuousSec)
+            // YOLO 设置
+            .putBoolean("yolo_enabled", switchYoloEnable.isChecked)
+            .putFloat("yolo_confidence_threshold", yoloConfidence)
+            .putFloat("yolo_iou_threshold", yoloIou)
+            .putString("yolo_target_classes", yoloTargetClasses)
             .apply()
 
         Toast.makeText(this, "设置已保存", Toast.LENGTH_SHORT).show()

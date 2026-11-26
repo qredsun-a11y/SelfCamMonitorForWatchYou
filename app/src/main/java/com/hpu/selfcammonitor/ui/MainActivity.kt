@@ -31,7 +31,6 @@ import com.hpu.selfcammonitor.utils.FileSizeFormatter
 import com.hpu.selfcammonitor.R
 import com.hpu.selfcammonitor.ui.recordings.RecordingsActivity
 import com.hpu.selfcammonitor.ui.settings.SettingsActivity
-import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -389,14 +388,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateStorageInfo() {
-        // 递归统计放到后台线程：长期运行后录像文件数千个，主线程 walk 会卡 UI
-        val dir = File(getExternalFilesDir(null), "Recordings")
+        // 从 MediaStore 统计录像总大小（放到后台线程，避免卡 UI）
         Thread {
-            val totalSize = if (dir.exists()) {
-                dir.walkTopDown()
-                    .filter { it.isFile && it.extension.equals("mp4", ignoreCase = true) }
-                    .sumOf { it.length() }
-            } else 0L
+            val totalSize = try {
+                com.hpu.selfcammonitor.utils.StorageUtil.queryVideos(this).sumOf { it.size }
+            } catch (e: Exception) {
+                android.util.Log.e("MainActivity", "统计录像大小失败", e)
+                0L
+            }
             // 自愈检查：可用空间恢复到阈值以上时解除"已满"标记（用户删除录像/清理空间后）
             val freeBytes = getExternalFilesDir(null)?.let {
                 try { StatFs(it.absolutePath).availableBytes } catch (_: Exception) { Long.MAX_VALUE }
