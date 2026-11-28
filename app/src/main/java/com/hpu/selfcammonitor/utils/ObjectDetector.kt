@@ -16,17 +16,16 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * YOLOv5n-int8 目标检测器
+ * YOLOv5n 目标检测器（dynamic range 量化：权重 int8，输入/输出 float32）
  * 基于 WatchYou 的 ObjectDetector 实现，适配 SelfCamMonitor 架构
  */
 class ObjectDetector(private val context: Context) {
 
     companion object {
         private const val TAG = "ObjectDetector"
-        // 真 INT8 模型：uint8 输入/输出。旧的 yolov5n_int8.tflite 名字带 int8 实为 FP32，勿用。
-        private const val MODEL_PATH = "yolov5n-int8.tflite"
-        // 输出反量化 scale（uint8, zero_point=0）：real = (q & 0xFF) * OUT_SCALE
-        private const val OUT_SCALE = 0.003918186761438847f
+        // dynamic range 量化模型：权重 int8、输入输出 float32，框坐标不被量化抹零。
+        // 旧的 yolov5n-int8.tflite 是全 int8（uint8 I/O），w/h 常被量化成 0，勿用。
+        private const val MODEL_PATH = "yolov5n-dynamic.tflite"
         private const val INPUT_SIZE = 640
         private const val CONFIDENCE_THRESHOLD = 0.5f
         private const val IOU_THRESHOLD = 0.45f
@@ -46,7 +45,7 @@ class ObjectDetector(private val context: Context) {
     private var interpreter: Interpreter? = null
     private var inputShape: IntArray = intArrayOf(1, INPUT_SIZE, INPUT_SIZE, 3)
     private var outputShape: IntArray = intArrayOf(1, 25200, 85)
-    private var inputSizeBytes: Int = 1 * INPUT_SIZE * INPUT_SIZE * 3 // uint8 = 1 byte
+    private var inputSizeBytes: Int = 1 * INPUT_SIZE * INPUT_SIZE * 3 * 4 // float32 = 4 bytes
 
     // === 真 INT8 切换后 native SIGSEGV 修复 ===
     // 1) TFLite Interpreter 非线程安全；2) onDestroy 的 close() 会释放 native 解释器，
@@ -121,12 +120,12 @@ class ObjectDetector(private val context: Context) {
             }
             interpreter = Interpreter(loadModelFile(MODEL_PATH), options)
 
-            // 使用 Python 检查确定的已知模型形状
-            // Input: [1, 640, 640, 3] uint8 (scale=1/255, zero_point=0)
-            // Output: [1, 25200, 85] uint8 (scale=OUT_SCALE, zero_point=0)
+            // 使用 Python 检查确定的已知模型形状（dynamic range：权重 int8，I/O float32）
+            // Input: [1, 640, 640, 3] float32
+            // Output: [1, 25200, 85] float32
             inputShape = intArrayOf(1, INPUT_SIZE, INPUT_SIZE, 3)
             outputShape = intArrayOf(1, 25200, 85)
-            inputSizeBytes = inputShape[1] * inputShape[2] * inputShape[3] // uint8 = 1 byte
+            inputSizeBytes = inputShape[1] * inputShape[2] * inputShape[3] * 4 // float32 = 4 bytes
 
             Log.i(TAG, "Model loaded. inputShape=${inputShape.contentToString()}, inputSizeBytes=$inputSizeBytes, outputShape=${outputShape.contentToString()}")
         } catch (e: Exception) {
@@ -157,8 +156,8 @@ class ObjectDetector(private val context: Context) {
                 return@synchronized emptyList()
             }
 
-            // 复用输出缓冲区（uint8，每元素 1 byte）
-            val outputSizeBytes = outputShape[1] * outputShape[2]
+            // 复用输出缓冲区（float32，每元素 4 byte）
+            val outputSizeBytes = outputShape[1] * outputShape[2] * 4
             val outBuf = outputBuffer ?: ByteBuffer.allocateDirect(outputSizeBytes)
                 .order(ByteOrder.nativeOrder()).also { outputBuffer = it }
 
@@ -168,14 +167,14 @@ class ObjectDetector(private val context: Context) {
             current.run(inBuf, outBuf)
             Log.d(TAG, "Inference complete")
 
-            // INT8 输出为 uint8：按字节读，再乘 OUT_SCALE 反量化回 0~1 浮点（zero_point=0）
+            // dynamic range 输出为 float32：rewind 后按 float 读，无需反量化
             outBuf.rewind()
-            fun out(index: Int): Float =
-                (outBuf.get(index).toInt() and 0xFF) * OUT_SCALE
+            val floatOutput = outBuf.asFloatBuffer()
+            fun out(index: Int): Float = floatOutput.get(index)
             val numDetections = outputShape[1].toInt()
             val elementsPerDetection = outputShape[2].toInt()
 
-            Log.d(TAG, "Output: numDetections=$numDetections, elementsPerDetection=$elementsPerDetection, totalElements=${outBuf.capacity()}")
+            Log.d(TAG, "Output: numDetections=$numDetections, elementsPerDetection=$elementsPerDetection, totalElements=${floatOutput.capacity()}")
 
             // === 诊断日志：统计原始置信度分布（每 20 次打一次，避免刷屏）===
             if (detectLogCount % 20 == 0) {
@@ -309,8 +308,8 @@ class ObjectDetector(private val context: Context) {
     }
 
     /**
-     * 填充输入缓冲区（uint8 原始像素值 0~255）
-     * 真 INT8 输入 scale=1/255、zero_point=0，故 q = round(pixel/255 ÷ 1/255) = pixel，直接写字节即可。
+     * 填充输入缓冲区（float32，归一化到 0~1）
+     * dynamic range 模型输入为 float32，写入归一化像素值即可。
      */
     private fun fillInputBuffer(bitmap: Bitmap, buffer: ByteBuffer) {
         buffer.clear()
@@ -318,11 +317,11 @@ class ObjectDetector(private val context: Context) {
         val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
         bitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
 
-        // NHWC format: [1, H, W, 3] - uint8 直接写 R, G, B 原始值（不除以 255）
+        // NHWC format: [1, H, W, 3] - float32 写 R, G, B（除以 255 归一化）
         for (pixel in pixels) {
-            buffer.put((pixel shr 16 and 0xFF).toByte()) // R
-            buffer.put((pixel shr 8 and 0xFF).toByte())  // G
-            buffer.put((pixel and 0xFF).toByte())        // B
+            buffer.putFloat((pixel shr 16 and 0xFF) / 255.0f) // R
+            buffer.putFloat((pixel shr 8 and 0xFF) / 255.0f)  // G
+            buffer.putFloat((pixel and 0xFF) / 255.0f)        // B
         }
         buffer.rewind()
         Log.d(TAG, "Input buffer filled: ${buffer.capacity()} bytes")
