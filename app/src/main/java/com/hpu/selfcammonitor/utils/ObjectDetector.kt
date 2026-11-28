@@ -4,8 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import org.tensorflow.lite.Interpreter
-import org.tensorflow.lite.DataType
-import org.tensorflow.lite.support.tensorbuffer.TensorBuffer
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -25,31 +23,47 @@ class ObjectDetector(private val context: Context) {
 
     companion object {
         private const val TAG = "ObjectDetector"
-        private const val MODEL_PATH = "yolov5n_int8.tflite"
+        // 真 INT8 模型：uint8 输入/输出。旧的 yolov5n_int8.tflite 名字带 int8 实为 FP32，勿用。
+        private const val MODEL_PATH = "yolov5n-int8.tflite"
+        // 输出反量化 scale（uint8, zero_point=0）：real = (q & 0xFF) * OUT_SCALE
+        private const val OUT_SCALE = 0.003918186761438847f
         private const val INPUT_SIZE = 640
         private const val CONFIDENCE_THRESHOLD = 0.5f
         private const val IOU_THRESHOLD = 0.45f
-
+        
         // 目标类别：person(0), bird(14), cat(15), dog(16), horse(17), sheep(18), cow(19)
         private val TARGET_CLASSES = setOf(0, 14, 15, 16, 17, 18, 19)
         private val CLASS_NAMES = mapOf(
             0 to "person", 14 to "bird", 15 to "cat", 16 to "dog",
             17 to "horse", 18 to "sheep", 19 to "cow"
         )
-
+        
         // 暴露给 SettingsActivity 使用
         val ALL_CLASS_NAMES = CLASS_NAMES
     }
 
+    @Volatile
     private var interpreter: Interpreter? = null
     private var inputShape: IntArray = intArrayOf(1, INPUT_SIZE, INPUT_SIZE, 3)
     private var outputShape: IntArray = intArrayOf(1, 25200, 85)
-    private var inputSizeBytes: Int = 1 * INPUT_SIZE * INPUT_SIZE * 3 * 4 // float32 = 4 bytes
+    private var inputSizeBytes: Int = 1 * INPUT_SIZE * INPUT_SIZE * 3 // uint8 = 1 byte
+
+    // === 真 INT8 切换后 native SIGSEGV 修复 ===
+    // 1) TFLite Interpreter 非线程安全；2) onDestroy 的 close() 会释放 native 解释器，
+    //    而推理协程仍可能在 run() 内（协程 cancel 不会打断正在执行的 native 调用），
+    //    造成 use-after-free —— 设备 tombstone 栈顶即 NativeInterpreterWrapper_run。
+    // 用同一把锁串行化「填输入 → run → 读输出」全过程与 close()，并复用 direct
+    // ByteBuffer，避免 10fps 下高频分配/释放 1.2MB+2.1MB 堆外内存。
+    private val inferenceLock = Any()
+    @Volatile
+    private var closed = false
+    private var inputBuffer: ByteBuffer? = null
+    private var outputBuffer: ByteBuffer? = null
 
     // 协程作用域，用于异步检测
     private val job = Job()
     private val scope = CoroutineScope(Dispatchers.Default + job)
-
+    
     // 当前正在检测的标志
     @Volatile
     private var isDetecting = false
@@ -65,7 +79,7 @@ class ObjectDetector(private val context: Context) {
         iouThreshold = iou.coerceIn(0.05f, 0.95f)
         Log.d(TAG, "阈值已更新: confidence=$confidenceThreshold, iou=$iouThreshold")
     }
-
+    
     // 调试计数器
     private var debugCount = 0
     private var detectLogCount = 0
@@ -99,17 +113,20 @@ class ObjectDetector(private val context: Context) {
     private fun loadModel() {
         try {
             val options = Interpreter.Options().apply {
-                numThreads = 2
+                // 全整数量化模型 + XNNPACK 多线程在部分设备上偶发 native SIGSEGV；
+                // 改单线程并关闭 XNNPACK delegate，走内置量化 kernel，稳定性优先。
+                numThreads = 1
                 useNNAPI = false
+                setUseXNNPACK(false)
             }
             interpreter = Interpreter(loadModelFile(MODEL_PATH), options)
 
             // 使用 Python 检查确定的已知模型形状
-            // Input: [1, 640, 640, 3] float32
-            // Output: [1, 25200, 85] float32
+            // Input: [1, 640, 640, 3] uint8 (scale=1/255, zero_point=0)
+            // Output: [1, 25200, 85] uint8 (scale=OUT_SCALE, zero_point=0)
             inputShape = intArrayOf(1, INPUT_SIZE, INPUT_SIZE, 3)
             outputShape = intArrayOf(1, 25200, 85)
-            inputSizeBytes = inputShape[1] * inputShape[2] * inputShape[3] * 4
+            inputSizeBytes = inputShape[1] * inputShape[2] * inputShape[3] // uint8 = 1 byte
 
             Log.i(TAG, "Model loaded. inputShape=${inputShape.contentToString()}, inputSizeBytes=$inputSizeBytes, outputShape=${outputShape.contentToString()}")
         } catch (e: Exception) {
@@ -122,44 +139,50 @@ class ObjectDetector(private val context: Context) {
      * @param bitmap 输入图片
      * @return 检测结果列表
      */
-    fun detect(bitmap: Bitmap): List<DetectionResult> {
-        val interpreter = this.interpreter ?: return emptyList()
+    fun detect(bitmap: Bitmap): List<DetectionResult> = synchronized(inferenceLock) {
+        // close() 之后不再触碰解释器；整段推理与 close() 共用一把锁，杜绝并发/释放后使用
+        if (closed) return@synchronized emptyList()
+        val current = interpreter ?: return@synchronized emptyList()
         val results = mutableListOf<DetectionResult>()
 
         try {
             val scaled = Bitmap.createScaledBitmap(bitmap, INPUT_SIZE, INPUT_SIZE, true)
-            val inputBuffer = fillInputBuffer(scaled)
+            val inBuf = inputBuffer ?: ByteBuffer.allocateDirect(inputSizeBytes)
+                .order(ByteOrder.nativeOrder()).also { inputBuffer = it }
 
             // 验证输入缓冲区大小
-            if (inputBuffer.capacity() != inputSizeBytes) {
-                Log.e(TAG, "Input buffer size mismatch: got ${inputBuffer.capacity()}, expected $inputSizeBytes")
-                scaled.recycle()
-                return emptyList()
+            if (inBuf.capacity() != inputSizeBytes) {
+                Log.e(TAG, "Input buffer size mismatch: got ${inBuf.capacity()}, expected $inputSizeBytes")
+                if (scaled !== bitmap) scaled.recycle()
+                return@synchronized emptyList()
             }
 
-            // 使用 ByteBuffer 作为输出
-            val outputSizeBytes = outputShape[1] * outputShape[2] * 4
-            val outputByteBuffer = ByteBuffer.allocateDirect(outputSizeBytes)
-            outputByteBuffer.order(ByteOrder.nativeOrder())
+            // 复用输出缓冲区（uint8，每元素 1 byte）
+            val outputSizeBytes = outputShape[1] * outputShape[2]
+            val outBuf = outputBuffer ?: ByteBuffer.allocateDirect(outputSizeBytes)
+                .order(ByteOrder.nativeOrder()).also { outputBuffer = it }
+
+            fillInputBuffer(scaled, inBuf)
 
             Log.d(TAG, "Running inference...")
-            interpreter.run(inputBuffer, outputByteBuffer)
+            current.run(inBuf, outBuf)
             Log.d(TAG, "Inference complete")
 
-            // 关键：rewind() 必须在 asFloatBuffer() 之前调用
-            outputByteBuffer.rewind()
-            val output = outputByteBuffer.asFloatBuffer()
+            // INT8 输出为 uint8：按字节读，再乘 OUT_SCALE 反量化回 0~1 浮点（zero_point=0）
+            outBuf.rewind()
+            fun out(index: Int): Float =
+                (outBuf.get(index).toInt() and 0xFF) * OUT_SCALE
             val numDetections = outputShape[1].toInt()
             val elementsPerDetection = outputShape[2].toInt()
 
-            Log.d(TAG, "Output: numDetections=$numDetections, elementsPerDetection=$elementsPerDetection, totalElements=${output.capacity()}")
+            Log.d(TAG, "Output: numDetections=$numDetections, elementsPerDetection=$elementsPerDetection, totalElements=${outBuf.capacity()}")
 
             // === 诊断日志：统计原始置信度分布（每 20 次打一次，避免刷屏）===
             if (detectLogCount % 20 == 0) {
                 var cnt01 = 0; var cnt03 = 0; var cnt05 = 0
                 var maxObjConf = 0f
                 for (i in 0 until numDetections) {
-                    val objConf = output.get(i * elementsPerDetection + 4)
+                    val objConf = out(i * elementsPerDetection + 4)
                     if (objConf > maxObjConf) maxObjConf = objConf
                     if (objConf > 0.1f) cnt01++
                     if (objConf > 0.3f) cnt03++
@@ -174,17 +197,17 @@ class ObjectDetector(private val context: Context) {
             val candidates = mutableListOf<DetectionResult>()
             for (i in 0 until numDetections) {
                 val baseOffset = i * elementsPerDetection
-                val xCenter = output.get(baseOffset + 0)
-                val yCenter = output.get(baseOffset + 1)
-                val width = output.get(baseOffset + 2)
-                val height = output.get(baseOffset + 3)
-                val objectness = output.get(baseOffset + 4)
+                val xCenter = out(baseOffset + 0)
+                val yCenter = out(baseOffset + 1)
+                val width = out(baseOffset + 2)
+                val height = out(baseOffset + 3)
+                val objectness = out(baseOffset + 4)
 
                 if (objectness >= confidenceThreshold) {
                     var maxClassProb = 0f
                     var classId = -1
                     for (c in 0 until 80) {
-                        val prob = output.get(baseOffset + 5 + c)
+                        val prob = out(baseOffset + 5 + c)
                         if (prob > maxClassProb) {
                             maxClassProb = prob
                             classId = c
@@ -217,11 +240,12 @@ class ObjectDetector(private val context: Context) {
             if (results.isNotEmpty()) {
                 Log.i(TAG, "🎯 NMS 后保留 ${results.size} 个目标: ${results.joinToString(", ") { "${it.className}(${String.format("%.2f", it.confidence)})" }}")
             }
-            scaled.recycle()
+            // 尺寸相同时 createScaledBitmap 会直接返回入参 bitmap，不能把它回收掉
+            if (scaled !== bitmap) scaled.recycle()
         } catch (e: Exception) {
             Log.e(TAG, "Detection failed", e)
         }
-        return results
+        results
     }
 
     /**
@@ -272,7 +296,7 @@ class ObjectDetector(private val context: Context) {
             callback(emptyList())
             return
         }
-
+        
         scope.launch {
             isDetecting = true
             try {
@@ -285,25 +309,23 @@ class ObjectDetector(private val context: Context) {
     }
 
     /**
-     * 填充输入缓冲区（归一化到 0-1）
+     * 填充输入缓冲区（uint8 原始像素值 0~255）
+     * 真 INT8 输入 scale=1/255、zero_point=0，故 q = round(pixel/255 ÷ 1/255) = pixel，直接写字节即可。
      */
-    private fun fillInputBuffer(bitmap: Bitmap): ByteBuffer {
-        val buffer = ByteBuffer.allocateDirect(inputSizeBytes)
-        buffer.order(ByteOrder.nativeOrder())
-        buffer.rewind()
+    private fun fillInputBuffer(bitmap: Bitmap, buffer: ByteBuffer) {
+        buffer.clear()
 
         val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
         bitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
 
-        // NHWC format: [1, H, W, 3] - write R, G, B for each pixel
+        // NHWC format: [1, H, W, 3] - uint8 直接写 R, G, B 原始值（不除以 255）
         for (pixel in pixels) {
-            buffer.putFloat((pixel shr 16 and 0xFF) / 255.0f) // R
-            buffer.putFloat((pixel shr 8 and 0xFF) / 255.0f)  // G
-            buffer.putFloat((pixel and 0xFF) / 255.0f)       // B
+            buffer.put((pixel shr 16 and 0xFF).toByte()) // R
+            buffer.put((pixel shr 8 and 0xFF).toByte())  // G
+            buffer.put((pixel and 0xFF).toByte())        // B
         }
         buffer.rewind()
         Log.d(TAG, "Input buffer filled: ${buffer.capacity()} bytes")
-        return buffer
     }
 
     /**
@@ -452,11 +474,19 @@ class ObjectDetector(private val context: Context) {
      * 释放资源
      */
     fun close() {
+        // 先标记关闭：锁外排队中的 detect() 会立即返回，不会再进入解释器
+        closed = true
         job.cancel()
-        interpreter?.close()
-        interpreter = null
+        // 等正在进行的整次推理（含输出解析）结束后再释放 native 解释器，
+        // 避免 TFLite 的 use-after-free SIGSEGV
+        synchronized(inferenceLock) {
+            interpreter?.close()
+            interpreter = null
+            inputBuffer = null
+            outputBuffer = null
+        }
     }
-
+    
     /** 当前是否正在检测 */
     val isBusy: Boolean get() = isDetecting
 }
