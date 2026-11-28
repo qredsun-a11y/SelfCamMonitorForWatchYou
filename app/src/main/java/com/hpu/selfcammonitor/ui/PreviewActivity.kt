@@ -40,6 +40,7 @@ class PreviewActivity : AppCompatActivity() {
     }
 
     private lateinit var ivPreview: ImageView
+    private lateinit var detectionOverlay: DetectionOverlayView
     private lateinit var tvRec: TextView
     private lateinit var tvMode: TextView
     private lateinit var tvClock: TextView
@@ -49,6 +50,9 @@ class PreviewActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val latestFrame = AtomicReference<ByteArray?>(null)
+    // 帧头携带的叠加框信息：与 latestFrame 同帧更新，解码后一并绘制
+    private data class OverlayInfo(val json: String?, val detectedAt: Long, val size: String?)
+    private val latestOverlay = AtomicReference<OverlayInfo?>(null)
     @Volatile
     private var decodeScheduled = false
     @Volatile
@@ -66,6 +70,11 @@ class PreviewActivity : AppCompatActivity() {
             lastFrameArrival = System.currentTimeMillis()
             frameCounter.incrementAndGet()
             scheduleDecode()
+        }
+
+        override fun onFrameWithOverlay(jpeg: ByteArray, boxJson: String?, detectedAtMs: Long, boxSize: String?) {
+            latestOverlay.set(OverlayInfo(boxJson, detectedAtMs, boxSize))
+            onFrame(jpeg)
         }
     }
 
@@ -124,6 +133,7 @@ class PreviewActivity : AppCompatActivity() {
         // 内容自动布局在状态栏下方，全面屏/非全面屏均正常
 
         ivPreview = findViewById(R.id.ivPreview)
+        detectionOverlay = findViewById(R.id.detectionOverlay)
         tvRec = findViewById(R.id.tvRec)
         tvMode = findViewById(R.id.tvMode)
         tvClock = findViewById(R.id.tvClock)
@@ -171,10 +181,16 @@ class PreviewActivity : AppCompatActivity() {
 
     private fun doDecode() {
         val bytes = latestFrame.getAndSet(null) ?: return
+        val overlay = latestOverlay.getAndSet(null)
         lastDecodeAt = SystemClock.uptimeMillis()
         try {
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
             ivPreview.setImageBitmap(bmp)
+            if (overlay != null) {
+                detectionOverlay.update(overlay.json, overlay.detectedAt, bmp.width, bmp.height)
+            } else {
+                detectionOverlay.clear()
+            }
         } catch (_: Exception) {
         }
     }

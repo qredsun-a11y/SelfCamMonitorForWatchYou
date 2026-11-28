@@ -51,7 +51,9 @@ class StreamServer(port: Int = 8080) : NanoHTTPD(port) {
         }
 
         if (session?.uri == "/status") {
-            val json = """{"mjpegEnabled":$isMjpegEnabled,"clientCount":${mjpegStreamer.getClientCount()},"lastFrameAge":${mjpegStreamer.getLastFrameAge()}}"""
+            val boxes = mjpegStreamer.getLatestBoxesJson() ?: "[]"
+            val detectedAt = mjpegStreamer.getLatestDetectedAt()
+            val json = """{"mjpegEnabled":$isMjpegEnabled,"clientCount":${mjpegStreamer.getClientCount()},"lastFrameAge":${mjpegStreamer.getLastFrameAge()},"boxes":$boxes,"detectedAt":$detectedAt}"""
             val res = newFixedLengthResponse(Response.Status.OK, "application/json", json)
             res.addHeader("Cache-Control", "no-store")
             return res
@@ -73,6 +75,8 @@ class StreamServer(port: Int = 8080) : NanoHTTPD(port) {
                 Response.Status.OK, "image/jpeg", ByteArrayInputStream(jpeg), jpeg.size.toLong()
             )
             res.addHeader("Cache-Control", "no-store")
+            mjpegStreamer.getLatestBoxesJson()?.let { res.addHeader("X-Boxes", it) }
+            res.addHeader("X-Detected-At", mjpegStreamer.getLatestDetectedAt().toString())
             return res
         }
 
@@ -127,6 +131,7 @@ body{display:flex;flex-direction:column}
 #wrapper{position:relative;transform-origin:center center;transition:none;display:flex;align-items:center;justify-content:center;will-change:transform}
 #img{display:block;max-width:100%;max-height:100%;object-fit:contain;-webkit-user-drag:none;user-select:none}
 #cv{display:none;max-width:100%;max-height:100%;-webkit-user-drag:none;user-select:none}
+#boxes{position:absolute;top:0;left:0;pointer-events:none}
 #overlay{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;color:#666;font-size:16px;display:none}
 #overlay.show{display:block}
 #bottombar{padding:6px 12px;background:#2a2a2a;font-size:12px;color:#888;flex-shrink:0;display:flex;justify-content:space-between}
@@ -148,7 +153,7 @@ body{display:flex;flex-direction:column}
 <button id="btn-f" class="btn">全屏</button>
 </div>
 <div id="container">
-<div id="wrapper"><canvas id="cv"></canvas><img id="img" decoding="async" alt="监控画面"></div>
+<div id="wrapper"><canvas id="cv"></canvas><img id="img" decoding="async" alt="监控画面"><canvas id="boxes"></canvas></div>
 <div id="overlay"></div>
 </div>
 <div id="bottombar">
@@ -162,6 +167,7 @@ body{display:flex;flex-direction:column}
 <script>
 var img=document.getElementById('img'),wrapper=document.getElementById('wrapper'),
 cv=document.getElementById('cv'),ctx=(function(){try{return cv.getContext('2d')}catch(e){return null}})(),
+boxCv=document.getElementById('boxes'),bctx=(function(){try{return boxCv.getContext('2d')}catch(e){return null}})(),
 dispEl=img,useBmp=false,
 dot=document.getElementById('dot'),st=document.getElementById('st'),
 fps=document.getElementById('fps'),ov=document.getElementById('overlay'),
@@ -183,28 +189,73 @@ if(window.createImageBitmap&&ctx){
   useBmp=true;dispEl=cv;
   cv.style.display='block';img.style.display='none';
 }
-var dfChain=Promise.resolve();
-function drawFrame(d){
+// 叠加框状态：框随帧头走，TTL 按实测帧间隔联动，避免按帧数计时在帧率波动时闪烁
+var frameInterval=100,lastBoxHeader='';
+var pendingFrame=null,pendingInfo=null,pumpRunning=false;
+function ttlMs(){return Math.max(1200,3*frameInterval);}
+function parseBoxHeader(h){
+  if(!h)return null;
+  var m=/X-Boxes:\s*(\[[^\r\n]*\])/.exec(h),t=/X-Detected-At:\s*(\d+)/.exec(h),s=/X-Box-Size:\s*(\d+x\d+)/.exec(h);
+  if(!m)return null;
+  try{return {boxes:JSON.parse(m[1]),at:t?parseInt(t[1]):0,size:s?s[1]:''};}catch(e){return null;}
+}
+// 把框画进画面所在的同一个 canvas：坐标与图像共享像素空间，wrapper 的旋转/缩放/平移
+// 会同时作用于画面和框，天然对齐，不需要单独计算 overlay 的偏移与尺寸。
+function drawBoxesOnCanvas(c,cw,ch,info){
+  if(!info||Date.now()-info.at>ttlMs())return;
+  var sz=(info.size||'').split('x'),sw=parseInt(sz[0])||cw,sh=parseInt(sz[1])||ch;
+  var sx=cw/sw,sy=ch/sh;
+  c.lineWidth=2;c.font='12px sans-serif';
+  info.boxes.forEach(function(b){
+    var x=b.x1*sx,y=b.y1*sy,bw=(b.x2-b.x1)*sx,bh=(b.y2-b.y1)*sy;
+    c.strokeStyle='#ff3b30';c.strokeRect(x,y,bw,bh);
+    var label=b.l+' '+Math.round(b.c*100)+'%',tw=c.measureText(label).width;
+    c.fillStyle='rgba(213,0,0,0.85)';c.fillRect(x,Math.max(0,y-16),tw+6,16);
+    c.fillStyle='#fff';c.fillText(label,x+3,Math.max(12,y-4));
+  });
+}
+function drawFrame(d,info){
   var blob=new Blob([d],{type:'image/jpeg'});
   if(useBmp){
     return createImageBitmap(blob).then(function(bmp){
       if(cv.width!==bmp.width||cv.height!==bmp.height){cv.width=bmp.width;cv.height=bmp.height;}
       ctx.drawImage(bmp,0,0);bmp.close();
+      // 框与画面画在同一 canvas，天然共享坐标与变换
+      drawBoxesOnCanvas(ctx,cv.width,cv.height,info);
     });
   }
+  // 回退路径：img 无法叠加，用独立 canvas 覆盖（按 img 实际渲染矩形定位）
   return new Promise(function(res){
     if(bu)URL.revokeObjectURL(bu);
     bu=URL.createObjectURL(blob);
-    img.onload=img.onerror=function(){img.onload=img.onerror=null;res();};
+    img.onload=img.onerror=function(){img.onload=img.onerror=null;
+      var w=img.clientWidth||img.naturalWidth||640,h=img.clientHeight||img.naturalHeight||480;
+      boxCv.style.left=img.offsetLeft+'px';boxCv.style.top=img.offsetTop+'px';
+      boxCv.style.width=w+'px';boxCv.style.height=h+'px';
+      if(boxCv.width!==w||boxCv.height!==h){boxCv.width=w;boxCv.height=h;}
+      bctx.clearRect(0,0,w,h);
+      drawBoxesOnCanvas(bctx,w,h,info);
+      res();
+    };
     img.src=bu;
   });
 }
-function displayFrame(d){
+function displayFrame(d,info){
   if(d.length<100)return;
   lf=Date.now();fc++;
   if(stat!=='live')setStatus('live');
-  // 串行链：createImageBitmap 异步完成顺序不保证，必须按帧序排队绘制，否则画面会回跳
-  dfChain=dfChain.then(function(){return drawFrame(d);}).catch(function(){});
+  // 单槽覆盖：只保留最新一帧，解码跟不上时丢弃旧帧，避免绘制队列堆积导致画面/框滞后
+  pendingFrame=d;pendingInfo=info;
+  if(pumpRunning)return;
+  pumpRunning=true;
+  (function pump(){
+    if(!pendingFrame){pumpRunning=false;return;}
+    var frame=pendingFrame,boxInfo=pendingInfo;
+    pendingFrame=null;pendingInfo=null;
+    drawFrame(frame,boxInfo).catch(function(){}).then(function(){
+      pump();
+    });
+  })();
 }
 function findM(a,m,f){for(var i=f;i<a.length-1;i++)if(a[i]===0xFF&&a[i+1]===m)return i;return -1;}
 // 帧解析位置记忆：SOI 已找到时不再重扫，EOI 从上次末尾续扫（标记可能跨网络分块）
@@ -226,13 +277,21 @@ async function startStream(){
       for(;;){
         var soi=soiCached>=0?soiCached:findM(buf,0xD8,0);
         if(soi<0){buf=new Uint8Array(0);soiCached=-1;eoiFrom=-1;break;}
+        // part header 在 SOI 之前：整段可读时解析一次，跨分块时沿用上一帧的框信息
+        if(soi>0){
+          try{
+            var hs='',hb=buf.subarray(0,Math.min(soi,4096));
+            for(var hi=0;hi<hb.length;hi++)hs+=String.fromCharCode(hb[hi]);
+            if(hs.indexOf('MYBOUNDARY')>=0)lastBoxHeader=hs;
+          }catch(e){}
+        }
         var eoi=findM(buf,0xD9,Math.max(soi+2,eoiFrom));
         if(eoi<0){
           if(soi>0)buf=buf.slice(soi);
           soiCached=0;eoiFrom=buf.length-1;  // -1：FF D9 标记可能跨分块，末尾重叠加一
           break;
         }
-        displayFrame(buf.slice(soi,eoi+2));
+        displayFrame(buf.slice(soi,eoi+2),parseBoxHeader(lastBoxHeader));
         buf=buf.slice(eoi+2);
         soiCached=-1;eoiFrom=-1;
       }
@@ -265,7 +324,8 @@ function heartbeat(){
 }
 setInterval(function(){
   var z=zoom>1.01?(Math.round(zoom*10)/10)+'x':'';
-  if(stat==='live'&&fc>0)fps.textContent=z?z+' · '+fc+' fps':fc+' fps';else fps.textContent=z;
+  if(stat==='live'&&fc>0){fps.textContent=z?z+' · '+fc+' fps':fc+' fps';frameInterval=1000/fc;}
+  else fps.textContent=z;
   fc=0;
 },1000);
 setInterval(function(){

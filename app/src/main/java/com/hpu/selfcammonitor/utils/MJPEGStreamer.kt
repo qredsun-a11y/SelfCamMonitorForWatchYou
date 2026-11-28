@@ -20,6 +20,11 @@ class MJPEGStreamer {
      */
     interface FrameListener {
         fun onFrame(jpeg: ByteArray)
+
+        /** 带叠加框的帧回调；默认实现忽略框，保持旧调用方兼容 */
+        fun onFrameWithOverlay(jpeg: ByteArray, boxJson: String?, detectedAtMs: Long, boxSize: String?) {
+            onFrame(jpeg)
+        }
     }
 
 
@@ -187,9 +192,38 @@ class MJPEGStreamer {
     // 本地预览监听集合（并发安全：编码线程通知，UI 线程增删）
     private val frameListeners = ConcurrentHashMap.newKeySet<FrameListener>()
 
+    /**
+     * 叠加框提供者：由 CameraService 注入，返回当前检测快照。
+     * 每帧只在编码线程读一次，解析/序列化成本与客户端数无关。
+     */
+    @Volatile
+    var snapshotProvider: (() -> DetectionSnapshot?)? = null
+
     fun addFrameListener(listener: FrameListener) { frameListeners.add(listener) }
 
     fun removeFrameListener(listener: FrameListener) { frameListeners.remove(listener) }
+
+    /** 一帧的叠加框元数据：紧凑 JSON + 检测时间戳 + JPEG 尺寸 */
+    private data class OverlayHeader(val json: String, val detectedAtMs: Long, val size: String)
+
+    /** 把检测快照序列化为紧凑 JSON；无框时返回 null */
+    private fun buildOverlayHeader(snapshot: DetectionSnapshot?): OverlayHeader? {
+        if (snapshot == null || snapshot.boxes.isEmpty()) return null
+        val sb = StringBuilder(snapshot.boxes.size * 48)
+        sb.append('[')
+        snapshot.boxes.forEachIndexed { index, b ->
+            if (index > 0) sb.append(',')
+            sb.append("{\"x1\":").append(b.x1)
+                .append(",\"y1\":").append(b.y1)
+                .append(",\"x2\":").append(b.x2)
+                .append(",\"y2\":").append(b.y2)
+                .append(",\"l\":\"").append(b.label.replace("\"", ""))
+                .append("\",\"c\":").append(String.format(java.util.Locale.ROOT, "%.2f", b.confidence))
+                .append('}')
+        }
+        sb.append(']')
+        return OverlayHeader(sb.toString(), snapshot.detectedAtMs, "${snapshot.jpegWidth}x${snapshot.jpegHeight}")
+    }
 
     // 最近一次推帧时间戳（供 /status 端点判断画面是否活跃）
     @Volatile
@@ -212,6 +246,12 @@ class MJPEGStreamer {
 
     /** 获取最新一帧 JPEG 数据（供 /snapshot 端点） */
     fun getLatestJpeg(): ByteArray? = latestJpeg.get()
+
+    /** 最近一次快照的 JSON（供 /snapshot 与 /status 端点以响应头返回） */
+    fun getLatestBoxesJson(): String? = buildOverlayHeader(snapshotProvider?.invoke())?.json
+
+    /** 最近一次检测时间戳 */
+    fun getLatestDetectedAt(): Long = snapshotProvider?.invoke()?.detectedAtMs ?: 0L
 
     /** 当前 MJPEG 客户端数量 */
     fun getClientCount(): Int = clients.size
@@ -273,16 +313,23 @@ class MJPEGStreamer {
         latestJpeg.set(jpegData)
         lastFrameTime = System.currentTimeMillis()
 
+        // 每帧只读一次快照，供本地预览与网络客户端共用（成本与客户端数无关）
+        val overlay = buildOverlayHeader(snapshotProvider?.invoke())
+
         // 通知本地预览监听（原始 JPEG，无 multipart 头）；须在无网络客户端的提前返回之前
         if (frameListeners.isNotEmpty()) {
-            frameListeners.forEach { it.onFrame(jpegData) }
+            frameListeners.forEach { it.onFrameWithOverlay(jpegData, overlay?.json, overlay?.detectedAtMs ?: 0L, overlay?.size) }
         }
 
         if (clients.isEmpty()) return
 
+        val boxLines = if (overlay != null) {
+            "X-Boxes: ${overlay.json}\r\nX-Detected-At: ${overlay.detectedAtMs}\r\nX-Box-Size: ${overlay.size}\r\n"
+        } else ""
         val frameHeader = "\r\n--$BOUNDARY\r\n" +
                 "Content-Type: image/jpeg\r\n" +
-                "Content-Length: ${jpegData.size}\r\n\r\n"
+                "Content-Length: ${jpegData.size}\r\n" +
+                boxLines + "\r\n"
         val headerBytes = frameHeader.toByteArray()
         val frameBytes = ByteArray(headerBytes.size + jpegData.size)
         System.arraycopy(headerBytes, 0, frameBytes, 0, headerBytes.size)

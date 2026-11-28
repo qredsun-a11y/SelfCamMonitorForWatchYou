@@ -219,6 +219,8 @@ class CameraService : LifecycleService() {
         // 配合 pendingEncode 槽位，单线程 + 覆盖式投递天然保序且自带丢帧
         encodeExecutor = Executors.newSingleThreadExecutor()
         mjpegStreamer = MJPEGStreamer()
+        // 叠加框：每帧从检测器读一次快照，避免推流器反向依赖检测器
+        mjpegStreamer.snapshotProvider = { hybridDetector.getDetectionSnapshot() }
         streamServer = StreamServer(8080)
         streamServer.setMJPEGStreamer(mjpegStreamer)
 
@@ -516,6 +518,8 @@ class CameraService : LifecycleService() {
     }
 
     private fun startCamera() {
+        // 重新绑定会改变图像几何（分辨率/镜头/旋转），旧快照的坐标不再适用
+        hybridDetector.clearDetectionSnapshot()
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
             cameraProvider = cameraProviderFuture.get()

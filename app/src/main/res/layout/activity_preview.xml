@@ -11,6 +11,14 @@
         android:scaleType="fitCenter"
         android:contentDescription="监控画面" />
 
+    <!-- 识别框叠加层：与 ImageView 同尺寸、同为 fitCenter 映射 -->
+    <com.hpu.selfcammonitor.ui.DetectionOverlayView
+        android:id="@+id/detectionOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="false"
+        android:focusable="false" />
+
     <!-- 顶部 HUD 信息栏：REC 状态 / 模式 / fps / 存储 / 时间码 -->
     <LinearLayout
         android:layout_width="match_parent"

@@ -1,6 +1,7 @@
 package com.hpu.selfcammonitor.utils
 
 import android.content.Context
+import kotlin.math.min
 import androidx.camera.core.ImageProxy
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -9,6 +10,60 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** 叠加用的框，坐标已经映射到 MJPEG JPEG 像素空间（含旋转） */
+data class OverlayBox(
+    val x1: Int, val y1: Int, val x2: Int, val y2: Int,
+    val label: String, val confidence: Float
+)
+
+/** 带时间戳的检测快照；jpegWidth/jpegHeight 为旋转后的 JPEG 尺寸 */
+data class DetectionSnapshot(
+    val boxes: List<OverlayBox>,
+    val detectedAtMs: Long,
+    val jpegWidth: Int,
+    val jpegHeight: Int
+)
+
+/**
+ * 把 640x640 letterbox 空间的框逆映射回 JPEG 像素坐标。
+ * 先反 letterbox 得到源图坐标，再按 rotation 旋转（与 MJPEGStreamer.rotateNv21 一致）。
+ */
+internal fun mapDetectionsToJpeg(
+    detections: List<DetectionResult>,
+    srcWidth: Int, srcHeight: Int, rotation: Int,
+    jpegWidth: Int, jpegHeight: Int
+): List<OverlayBox> {
+    val scale = min(640f / srcWidth, 640f / srcHeight)
+    val scaledW = (srcWidth * scale).toInt()
+    val scaledH = (srcHeight * scale).toInt()
+    val offsetX = (640 - scaledW) / 2f
+    val offsetY = (640 - scaledH) / 2f
+
+    fun mapPoint(x: Int, y: Int): Pair<Float, Float> {
+        val lx = (x - offsetX) / scale
+        val ly = (y - offsetY) / scale
+        return when (rotation % 360) {
+            90 -> (srcHeight - ly) to lx
+            180 -> (srcWidth - lx) to (srcHeight - ly)
+            270 -> ly to (srcWidth - lx)
+            else -> lx to ly
+        }
+    }
+
+    return detections.map { d ->
+        val (ax, ay) = mapPoint(d.x1, d.y1)
+        val (bx, by) = mapPoint(d.x2, d.y2)
+        OverlayBox(
+            x1 = minOf(ax, bx).toInt().coerceIn(0, jpegWidth),
+            y1 = minOf(ay, by).toInt().coerceIn(0, jpegHeight),
+            x2 = maxOf(ax, bx).toInt().coerceIn(0, jpegWidth),
+            y2 = maxOf(ay, by).toInt().coerceIn(0, jpegHeight),
+            label = d.className,
+            confidence = d.confidence
+        )
+    }
+}
 
 /**
  * 混合检测器：帧差预检测 + YOLO 确认（方案 B）
@@ -59,7 +114,16 @@ class HybridDetector(private val context: Context) {
     
     @Volatile
     private var lastDetections: List<DetectionResult> = emptyList()
-    
+
+    // 供 MJPEG header / 本地预览叠加使用的快照（含时间戳，消费端按 TTL 显示）
+    @Volatile
+    private var detectionSnapshot: DetectionSnapshot? = null
+
+    fun getDetectionSnapshot(): DetectionSnapshot? = detectionSnapshot
+
+    /** 分辨率/帧率/镜头变更导致相机重新绑定时调用，避免旧尺寸框映射到新画面 */
+    fun clearDetectionSnapshot() { detectionSnapshot = null; lastDetections = emptyList() }
+
     // 协程作用域
     private val job = Job()
     private val scope = CoroutineScope(Dispatchers.Default + job)
@@ -138,6 +202,10 @@ class HybridDetector(private val context: Context) {
             //    杜绝每帧堆积协程（ObjectDetector.isBusy 对同步 detect() 无效）
             if (yoloInFlight.compareAndSet(false, true)) {
                 lastYoloTime = now
+                // 捕获几何信息：异步结果回来时 imageProxy 已 close，且旋转由 MJPEG 在 NV21 层完成
+                val srcW = imageProxy.width
+                val srcH = imageProxy.height
+                val rotation = imageProxy.imageInfo.rotationDegrees
                 val bitmap = objectDetector.createDetectionBitmap(imageProxy)
                 if (bitmap != null) {
                     scope.launch {
@@ -145,6 +213,14 @@ class HybridDetector(private val context: Context) {
                             val yoloResults = objectDetector.detect(bitmap)
                             val filtered = yoloResults.filter { it.classId in targetClasses }
                             lastDetections = filtered
+                            val jpegW = if (rotation == 90 || rotation == 270) srcH else srcW
+                            val jpegH = if (rotation == 90 || rotation == 270) srcW else srcH
+                            detectionSnapshot = DetectionSnapshot(
+                                boxes = mapDetectionsToJpeg(filtered, srcW, srcH, rotation, jpegW, jpegH),
+                                detectedAtMs = System.currentTimeMillis(),
+                                jpegWidth = jpegW,
+                                jpegHeight = jpegH
+                            )
                             if (filtered.isNotEmpty()) {
                                 Log.i(TAG, "✅ YOLO 确认目标: ${filtered.joinToString(", ")}")
                             } else {
@@ -179,6 +255,9 @@ class HybridDetector(private val context: Context) {
             return
         }
         
+        val srcW = imageProxy.width
+        val srcH = imageProxy.height
+        val rotation = imageProxy.imageInfo.rotationDegrees
         val bitmap = objectDetector.createDetectionBitmap(imageProxy)
         if (bitmap != null) {
             scope.launch {
@@ -186,6 +265,14 @@ class HybridDetector(private val context: Context) {
                     val results = objectDetector.detect(bitmap)
                     val filtered = results.filter { it.classId in targetClasses }
                     lastDetections = filtered
+                    val jpegW = if (rotation == 90 || rotation == 270) srcH else srcW
+                    val jpegH = if (rotation == 90 || rotation == 270) srcW else srcH
+                    detectionSnapshot = DetectionSnapshot(
+                        boxes = mapDetectionsToJpeg(filtered, srcW, srcH, rotation, jpegW, jpegH),
+                        detectedAtMs = System.currentTimeMillis(),
+                        jpegWidth = jpegW,
+                        jpegHeight = jpegH
+                    )
                     onResult(filtered)
                 } catch (e: Exception) {
                     Log.e(TAG, "❌ YOLO 检测异常", e)
@@ -220,6 +307,7 @@ class HybridDetector(private val context: Context) {
     fun reset() {
         motionDetector.reset()
         lastDetections = emptyList()
+        detectionSnapshot = null
         lastMotionTime = 0
         lastYoloTime = 0
     }
