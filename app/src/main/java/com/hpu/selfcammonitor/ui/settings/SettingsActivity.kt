@@ -27,6 +27,7 @@ import com.hpu.selfcammonitor.R
 import com.hpu.selfcammonitor.service.CameraService
 import com.hpu.selfcammonitor.ui.widget.MultiSelectDropdown
 import com.hpu.selfcammonitor.utils.ObjectDetector
+import com.hpu.selfcammonitor.utils.SmbUploader
 import com.hpu.selfcammonitor.utils.ToastUtil
 
 class SettingsActivity : AppCompatActivity() {
@@ -45,6 +46,16 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var etEndTime: EditText
     private lateinit var etUsername: EditText
     private lateinit var etPassword: EditText
+
+    // 局域网 SMB 备份
+    private lateinit var switchLanSync: SwitchMaterial
+    private lateinit var etSmbHost: EditText
+    private lateinit var etSmbPort: EditText
+    private lateinit var etSmbShare: EditText
+    private lateinit var etSmbPath: EditText
+    private lateinit var etSmbUser: EditText
+    private lateinit var etSmbPass: EditText
+    private lateinit var etSmbDomain: EditText
 
     private lateinit var spinnerMotionDuration: AutoCompleteTextView
     private lateinit var spinnerContinuousDuration: AutoCompleteTextView
@@ -97,6 +108,14 @@ class SettingsActivity : AppCompatActivity() {
         etEndTime = findViewById(R.id.etEndTime)
         etUsername = findViewById(R.id.etUsername)
         etPassword = findViewById(R.id.etPassword)
+        switchLanSync = findViewById(R.id.switchLanSync)
+        etSmbHost = findViewById(R.id.etSmbHost)
+        etSmbPort = findViewById(R.id.etSmbPort)
+        etSmbShare = findViewById(R.id.etSmbShare)
+        etSmbPath = findViewById(R.id.etSmbPath)
+        etSmbUser = findViewById(R.id.etSmbUser)
+        etSmbPass = findViewById(R.id.etSmbPass)
+        etSmbDomain = findViewById(R.id.etSmbDomain)
         spinnerMotionDuration = findViewById(R.id.spinner_motion_duration)
         spinnerMotionDuration.setAdapter(
             ArrayAdapter(
@@ -138,6 +157,39 @@ class SettingsActivity : AppCompatActivity() {
                     .setPositiveButton("知道了", null)
             )
         }
+
+        findViewById<Button>(R.id.btnSmbTest).setOnClickListener { testSmbConnection() }
+    }
+
+    /**
+     * 测试 SMB 连接：先用当前输入框内容落盘，再走与上传相同的连接代码。
+     * 测试成功不等于一定能写入（可能没权限），但能提前发现地址/端口/账号错误。
+     */
+    private fun testSmbConnection() {
+        persistSmbSettings()
+        if (SmbUploader.readConfig(this).host.isBlank() ||
+            SmbUploader.readConfig(this).share.isBlank()) {
+            ToastUtil.show(this, "请先填写服务器地址和共享目录")
+            return
+        }
+        ToastUtil.show(this, "正在测试 SMB 连接…")
+        SmbUploader.testConnection(this) { ok, message ->
+            ToastUtil.show(this, if (ok) "连接成功：$message" else "连接失败：$message")
+        }
+    }
+
+    /** 把 SMB 输入框内容写入 SharedPreferences，供测试连接及录像服务读取。 */
+    private fun persistSmbSettings() {
+        prefs.edit()
+            .putBoolean("lan_sync_enabled", switchLanSync.isChecked)
+            .putString("smb_host", etSmbHost.text.toString().trim())
+            .putInt("smb_port", etSmbPort.text.toString().trim().toIntOrNull() ?: 445)
+            .putString("smb_share", etSmbShare.text.toString().trim())
+            .putString("smb_path", etSmbPath.text.toString().trim().ifBlank { "WatchYou/videos" })
+            .putString("smb_user", etSmbUser.text.toString().trim())
+            .putString("smb_pass", etSmbPass.text.toString())
+            .putString("smb_domain", etSmbDomain.text.toString().trim())
+            .apply()
     }
 
     /**
@@ -161,12 +213,12 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun loadSettings() {
-        var fps = prefs.getInt("fps", 16)
+        var fps = prefs.getInt("fps", 10)
         if (fps > 30) fps = 30
         seekBarFps.progress = fps
         tvFpsValue.text = "${seekBarFps.progress} fps"
 
-        seekBarSensitivity.progress = prefs.getInt("sensitivity", 50)
+        seekBarSensitivity.progress = prefs.getInt("sensitivity", 15).coerceIn(0, 50)
         tvSensitivityValue.text = seekBarSensitivity.progress.toString()
 
         switchBoot.isChecked = prefs.getBoolean("boot_start", false)
@@ -181,6 +233,16 @@ class SettingsActivity : AppCompatActivity() {
         etEndTime.setText(prefs.getString("monitor_end", ""))
         etUsername.setText(prefs.getString("http_user", ""))
         etPassword.setText(prefs.getString("http_pass", ""))
+
+        // 局域网 SMB 备份
+        switchLanSync.isChecked = prefs.getBoolean("lan_sync_enabled", false)
+        etSmbHost.setText(prefs.getString("smb_host", ""))
+        etSmbPort.setText(prefs.getInt("smb_port", 445).toString())
+        etSmbShare.setText(prefs.getString("smb_share", ""))
+        etSmbPath.setText(prefs.getString("smb_path", "WatchYou/videos"))
+        etSmbUser.setText(prefs.getString("smb_user", ""))
+        etSmbPass.setText(prefs.getString("smb_pass", ""))
+        etSmbDomain.setText(prefs.getString("smb_domain", ""))
 
         // 加载运动录像时长（秒）
         val motionSec = prefs.getInt("motion_clip_sec", CameraService.Companion.DEFAULT_MOTION_CLIP_SEC)
@@ -199,7 +261,7 @@ class SettingsActivity : AppCompatActivity() {
         // YOLO 设置
         switchYoloEnable.isChecked = prefs.getBoolean("yolo_enabled", true)
         switchDarkBoost.isChecked = prefs.getBoolean("dark_boost", true)
-        val confidence = prefs.getFloat("yolo_confidence_threshold", 0.5f)
+        val confidence = prefs.getFloat("yolo_confidence_threshold", 0.2f).coerceIn(0f, 0.7f)
         seekBarYoloConfidence.progress = (confidence * 100).toInt()
         tvYoloConfidenceValue.text = String.format("%.2f", confidence)
         val iou = prefs.getFloat("yolo_iou_threshold", 0.45f)
@@ -363,6 +425,15 @@ class SettingsActivity : AppCompatActivity() {
             prefs.edit().putBoolean("motion_alert_enabled", isChecked).apply()
             sendReloadBroadcast()
         }
+
+        // SMB 开关即时生效；地址等文本项随「保存设置」落盘
+        switchLanSync.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean("lan_sync_enabled", isChecked).apply()
+            if (isChecked && (etSmbHost.text.toString().isBlank() || etSmbShare.text.toString().isBlank())) {
+                ToastUtil.show(this, "请填写服务器地址和共享目录")
+            }
+            sendReloadBroadcast()
+        }
     }
 
     /**
@@ -472,6 +543,8 @@ class SettingsActivity : AppCompatActivity() {
             .putFloat("yolo_iou_threshold", yoloIou)
             .putString("yolo_target_classes", yoloTargetClasses)
             .apply()
+
+        persistSmbSettings()
 
         ToastUtil.show(this, "设置已保存")
         // 发送广播通知服务重新加载

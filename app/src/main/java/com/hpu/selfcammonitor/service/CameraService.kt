@@ -53,6 +53,7 @@ import com.hpu.selfcammonitor.utils.DetectionResult
 import com.hpu.selfcammonitor.utils.RecordingBoxTimeline
 import com.hpu.selfcammonitor.utils.VideoBoxBurner
 import com.hpu.selfcammonitor.utils.StorageUtil
+import com.hpu.selfcammonitor.utils.SmbUploader
 import com.hpu.selfcammonitor.utils.ObjectDetector
 import com.hpu.selfcammonitor.ui.MainActivity
 import android.net.Uri
@@ -341,8 +342,8 @@ class CameraService : LifecycleService() {
         // 同步给 StreamServer
         streamServer.isMjpegEnabled = mjpegEnabled
 
-        // 读取动作灵敏度   设置灵敏度为 20（更敏感），轻微运动即触发录像；设为 80（较迟钝），需大幅度动作才触发。
-        val sensitivity = prefs.getInt("sensitivity", 50)
+        // 读取动作灵敏度（范围 0-50，数值越小越敏感；默认 15）
+        val sensitivity = prefs.getInt("sensitivity", 15).coerceIn(0, 50)
         hybridDetector.setMotionSensitivity(sensitivity)
 
         // YOLO 启用开关
@@ -357,7 +358,7 @@ class CameraService : LifecycleService() {
         hybridDetector.setDarkBoostEnabled(prefs.getBoolean("dark_boost", true))
 
         // YOLO 置信度阈值
-        val confidenceThreshold = prefs.getFloat("yolo_confidence_threshold", 0.5f)
+        val confidenceThreshold = prefs.getFloat("yolo_confidence_threshold", 0.2f).coerceIn(0f, 0.7f)
         hybridDetector.setConfidenceThreshold(confidenceThreshold)
 
         // YOLO IoU 阈值
@@ -382,7 +383,7 @@ class CameraService : LifecycleService() {
         continuousSegmentDurationMs = prefs.getInt("continuous_segment_sec", DEFAULT_CONTINUOUS_SEGMENT_SEC) * 1000L
 
         // 帧率控制（每秒平均策略）
-        targetFps = prefs.getInt("fps", 16).coerceIn(1, 30)
+        targetFps = prefs.getInt("fps", 10).coerceIn(1, 30)
 
         // 镜头选择（0=后置，1=前置）；与分辨率/帧率一样，启动相机时生效
         useFrontCamera = prefs.getInt("camera_facing", 0) == 1
@@ -1175,6 +1176,8 @@ class CameraService : LifecycleService() {
                 if (!ok) StorageUtil.markPendingComplete(applicationContext, uri)
                 StorageUtil.updateDuration(applicationContext, uri)
                 Log.d(TAG, "录像收尾完成: $fileName, 带框=$ok")
+                // 文件已写回并清 IS_PENDING，此时上传的是烙框后的最终版本
+                maybeBackupToSmb(uri, fileName)
                 onBurnFinished()
             }
             return true
@@ -1184,7 +1187,19 @@ class CameraService : LifecycleService() {
         )
         StorageUtil.markPendingComplete(this, uri)
         StorageUtil.updateDuration(this, uri)
+        maybeBackupToSmb(uri, fileName)
         return false
+    }
+
+    /**
+     * 本地录像发布完成后触发 SMB 备份。
+     * 用 applicationContext，上传走独立单线程队列，不纳入 pendingFinalizeCount/pendingBurnCount，
+     * 因此大文件上传不会拖住优雅停止；开关关闭或配置不全时工具内部直接跳过。
+     */
+    private fun maybeBackupToSmb(uri: Uri, fileName: String) {
+        SmbUploader.submit(applicationContext, uri, fileName) { ok, message ->
+            Log.i(TAG, "SMB 备份结果: $fileName, 成功=$ok, $message")
+        }
     }
 
     /**
@@ -1202,6 +1217,7 @@ class CameraService : LifecycleService() {
             Log.w(TAG, "录像异常结束但文件有内容，保留并发布: $fileName")
             StorageUtil.markPendingComplete(this, uri)
             StorageUtil.updateDuration(this, uri)
+            maybeBackupToSmb(uri, fileName)
         } else {
             StorageUtil.deletePending(this, uri)
         }

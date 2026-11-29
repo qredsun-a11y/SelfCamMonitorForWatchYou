@@ -29,6 +29,11 @@ android {
         versionName = "2.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // 只保留真机在用的 arm64-v8a，剔除 x86/x86_64/armeabi-v7a 的 TFLite/GPU so（体积大头）
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     if (releaseSigningReady) {
@@ -90,17 +95,19 @@ dependencies {
     // 网络请求（用于发送报警）
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
+    // SMB2/SMB3 客户端：录像备份到局域网 NAS / Windows 共享
+    implementation("com.hierynomus:smbj:0.11.5")
+
     implementation("androidx.camera:camera-video:1.3.3")
 
-    // TensorFlow Lite - YOLOv5 检测
+    // TensorFlow Lite - YOLOv5 检测（只用 CPU 推理；代码无 GpuDelegate 引用）
     implementation("org.tensorflow:tensorflow-lite:2.14.0")
-    implementation("org.tensorflow:tensorflow-lite-gpu:2.14.0")
     implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
 
-    // Guava for ListenableFuture
-    implementation("com.google.guava:guava:32.1.2-android")
+    // 注：CameraX 的 ListenableFuture 来自 androidx.concurrent，不依赖 Guava；
+    // 全项目无 Guava 直接引用，已移除 32.1.2-android（省 dex）。
 }

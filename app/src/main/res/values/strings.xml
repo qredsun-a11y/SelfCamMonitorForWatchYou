@@ -4,7 +4,7 @@
     <!-- YOLO 设置 -->
     <string name="yolo_settings_title">YOLO 目标检测设置</string>
     <string name="yolo_confidence_label">置信度阈值</string>
-    <string name="yolo_confidence_hint">检测置信度阈值 (0.1-0.9)</string>
+    <string name="yolo_confidence_hint">检测置信度阈值 (0.1-0.7)</string>
     <string name="yolo_iou_label">IoU 阈值</string>
     <string name="yolo_iou_hint">非极大值抑制 IoU 阈值 (0.1-0.9)</string>
     <string name="yolo_target_classes_label">检测目标类别</string>

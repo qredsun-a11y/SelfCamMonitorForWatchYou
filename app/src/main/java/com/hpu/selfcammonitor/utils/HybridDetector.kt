@@ -89,8 +89,8 @@ class HybridDetector(private val context: Context) {
         private const val TAG = "HybridDetector"
         
         // 默认配置
-        private const val DEFAULT_MOTION_SENSITIVITY = 50  // 0-100，越小越敏感
-        private const val DEFAULT_CONFIDENCE_THRESHOLD = 0.5f
+        private const val DEFAULT_MOTION_SENSITIVITY = 15  // 0-50，越小越敏感
+        private const val DEFAULT_CONFIDENCE_THRESHOLD = 0.2f
         private const val DEFAULT_IOU_THRESHOLD = 0.45f
         
         // 默认目标类别：本项目只支持这 7 类（person/bird/cat/dog/horse/sheep/cow），
@@ -186,7 +186,7 @@ class HybridDetector(private val context: Context) {
 
     /**
      * 设置运动检测灵敏度
-     * @param value 0-100，数值越小越敏感
+     * @param value 0-50，数值越小越敏感
      */
     fun setMotionSensitivity(value: Int) {
         motionSensitivity = value.coerceIn(0, 100)

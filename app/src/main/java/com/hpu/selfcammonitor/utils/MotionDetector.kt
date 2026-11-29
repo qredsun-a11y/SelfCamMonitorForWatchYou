@@ -8,16 +8,16 @@ class MotionDetector {
     companion object {
         private const val SCALE_WIDTH = 64
         private const val SCALE_HEIGHT = 48
-        private const val DEFAULT_SENSITIVITY = 50 // 0-100
+        private const val DEFAULT_SENSITIVITY = 15 // 0-50
     }
 
     // 上一帧的亮度数据
     private var previousLuma: ByteArray? = null
     private var sensitivity: Int = DEFAULT_SENSITIVITY
 
-    // 灵敏度设置（0-100，数值越小越敏感）
+    // 灵敏度设置（0-50，数值越小越敏感）
     fun setSensitivity(value: Int) {
-        sensitivity = value.coerceIn(0, 100)
+        sensitivity = value.coerceIn(0, 50)
     }
 
     /**
