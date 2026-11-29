@@ -1,7 +1,21 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
 }
+
+// Release signing credentials live in local.properties (gitignored, never commit them).
+// When they are absent, assembleRelease still works and only produces an unsigned APK.
+val localProps = Properties().apply {
+    val propsFile = rootProject.file("local.properties")
+    if (propsFile.isFile) FileInputStream(propsFile).use { load(it) }
+}
+val releaseKeystore = rootProject.file(localProps.getProperty("RELEASE_KEYSTORE") ?: "release.keystore")
+val releaseSigningReady = releaseKeystore.isFile && listOf(
+    "RELEASE_KEYSTORE_PASSWORD", "RELEASE_KEY_ALIAS", "RELEASE_KEY_PASSWORD"
+).all { !localProps.getProperty(it).isNullOrBlank() }
 
 android {
     namespace = "com.hpu.selfcammonitor"
@@ -17,8 +31,22 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    if (releaseSigningReady) {
+        signingConfigs {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = localProps.getProperty("RELEASE_KEYSTORE_PASSWORD")
+                keyAlias = localProps.getProperty("RELEASE_KEY_ALIAS")
+                keyPassword = localProps.getProperty("RELEASE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (releaseSigningReady) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
