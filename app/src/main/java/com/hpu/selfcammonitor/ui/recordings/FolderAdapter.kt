@@ -66,6 +66,7 @@ class FolderAdapter(
 
         holder.checkBox.setOnCheckedChangeListener(null)
         holder.itemView.setOnClickListener(null)
+        holder.itemView.setOnLongClickListener(null)
 
         if (isSelectMode) {
             val clickListener = View.OnClickListener {

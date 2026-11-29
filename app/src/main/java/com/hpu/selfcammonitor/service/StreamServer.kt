@@ -32,9 +32,17 @@ class StreamServer(port: Int = 8080) : NanoHTTPD(port) {
                 res.addHeader("WWW-Authenticate", "Basic realm=\"Camera\"")
                 return res
             }
-            val cred = String(
-                Base64.decode(auth.substring(6), Base64.DEFAULT)
-            ).split(":", limit = 2)  // limit=2：密码本身含":"时也能正确切分
+            // 畸形/非法 Base64 头不能打断请求线程，统一返回 401
+            val cred = try {
+                String(Base64.decode(auth.substring(6), Base64.DEFAULT))
+                    .split(":", limit = 2)  // limit=2：密码本身含":"时也能正确切分
+            } catch (e: IllegalArgumentException) {
+                val res = newFixedLengthResponse(
+                    Response.Status.UNAUTHORIZED, "text/plain", "认证失败"
+                )
+                res.addHeader("WWW-Authenticate", "Basic realm=\"Camera\"")
+                return res
+            }
             if (cred.size != 2 || cred[0] != username || cred[1] != password) {
                 val res = newFixedLengthResponse(
                     Response.Status.UNAUTHORIZED, "text/plain", "认证失败"
@@ -233,8 +241,7 @@ function drawFrame(d,info){
       boxCv.style.left=img.offsetLeft+'px';boxCv.style.top=img.offsetTop+'px';
       boxCv.style.width=w+'px';boxCv.style.height=h+'px';
       if(boxCv.width!==w||boxCv.height!==h){boxCv.width=w;boxCv.height=h;}
-      bctx.clearRect(0,0,w,h);
-      drawBoxesOnCanvas(bctx,w,h,info);
+      if(bctx){bctx.clearRect(0,0,w,h);drawBoxesOnCanvas(bctx,w,h,info);}
       res();
     };
     img.src=bu;

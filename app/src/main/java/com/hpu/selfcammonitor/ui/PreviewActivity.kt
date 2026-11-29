@@ -59,6 +59,16 @@ class PreviewActivity : AppCompatActivity() {
     private var lastFrameArrival = 0L
     private var lastDecodeAt = 0L
 
+    // 横幅三态：服务未运行 > 无画面 > 非监控时段。独立标志，由 refreshBanner 统一裁决显示
+    private var bannerServiceMissing = false
+    private var bannerNoFrame = false
+    private var bannerOutOfWindow = false
+
+    // 页面活跃标志（onStart~onStop）：所有后台回调回主线程前统一判断，
+    // 避免页面停止/销毁后仍更新已不可见的 View，也阻止 ticker 自我循环复活
+    @Volatile
+    private var pageActive = false
+
     // 帧率统计：监听回调线程计数，每秒结算一次显示
     private val frameCounter = AtomicInteger(0)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -81,6 +91,7 @@ class PreviewActivity : AppCompatActivity() {
     // 每秒结算：时钟 + 帧率 + REC/模式/时间窗状态
     private val hudTicker = object : Runnable {
         override fun run() {
+            if (!pageActive) return
             tvClock.text = timeFmt.format(Date())
             tvFps.text = "${frameCounter.getAndSet(0)} fps"
 
@@ -88,14 +99,13 @@ class PreviewActivity : AppCompatActivity() {
             if (service != null) {
                 tvMode.text = service.hudModeLabel
                 tvRec.visibility = if (service.hudRecording) View.VISIBLE else View.GONE
-                // 每秒重置横幅文案：避免被无帧超时提示覆盖后不恢复
-                if (service.hudWithinWindow) {
-                    tvWindowBanner.visibility = View.GONE
-                } else {
-                    tvWindowBanner.text = "当前为非监控时段，画面可能暂停"
-                    tvWindowBanner.visibility = View.VISIBLE
-                }
+                bannerServiceMissing = false
+                bannerOutOfWindow = !service.hudWithinWindow
+            } else {
+                bannerServiceMissing = true
+                bannerOutOfWindow = false
             }
+            refreshBanner()
             mainHandler.postDelayed(this, 1000)
         }
     }
@@ -103,22 +113,63 @@ class PreviewActivity : AppCompatActivity() {
     // 存储剩余：低频刷新（后台线程 StatFs，不占主线程）
     private val storageTicker = object : Runnable {
         override fun run() {
+            if (!pageActive) return
             Thread {
                 val free = try {
                     StatFs(getExternalFilesDir(null)?.absolutePath).availableBytes
                 } catch (_: Exception) {
                     null
                 }
-                val text = free?.let { "剩余 ${FileSizeFormatter.format(it)}" } ?: "剩余 --"
-                runOnUiThread { tvStorage.text = text }
+                if (pageActive) {
+                    val text = free?.let { "剩余 ${FileSizeFormatter.format(it)}" } ?: "剩余 --"
+                    runOnUiThread {
+                        if (pageActive && !isFinishing && !isDestroyed) tvStorage.text = text
+                    }
+                }
             }.start()
             mainHandler.postDelayed(this, STORAGE_REFRESH_MS)
         }
     }
 
-    private val noFrameCheck = Runnable {
-        if (System.currentTimeMillis() - lastFrameArrival > NO_FRAME_TIMEOUT_MS) {
-            tvWindowBanner.text = "无画面：请确认监控运行中，且已开启 MJPEG 推流"
+    private val noFrameCheck = object : Runnable {
+        override fun run() {
+            if (!pageActive) return
+            // 无帧状态随每秒 tick 更新；恢复收帧后自动清除，不再是一次性提示
+            bannerNoFrame = lastFrameArrival > 0L &&
+                    System.currentTimeMillis() - lastFrameArrival > NO_FRAME_TIMEOUT_MS
+            refreshBanner()
+            mainHandler.postDelayed(this, NO_FRAME_TIMEOUT_MS)
+        }
+    }
+
+    // 解码调度的两个 Runnable 改为具名字段，onStop 可一并从主线程队列移除，
+    // 避免页面停止后仍被调度并访问 ivPreview / detectionOverlay
+    private val decodeDeferred = Runnable { if (pageActive) doDecode() }
+    private val decodeDispatch = Runnable {
+        decodeScheduled = false
+        if (pageActive) {
+            val now = SystemClock.uptimeMillis()
+            val elapsed = now - lastDecodeAt
+            if (elapsed < MIN_DECODE_INTERVAL_MS) {
+                mainHandler.postDelayed(decodeDeferred, MIN_DECODE_INTERVAL_MS - elapsed)
+            } else {
+                doDecode()
+            }
+        }
+    }
+
+    /** 按优先级裁决横幅显示：服务未运行 > 无画面 > 非监控时段 > 隐藏 */
+    private fun refreshBanner() {
+        val text = when {
+            bannerServiceMissing -> "监控服务未运行"
+            bannerNoFrame -> "无画面：请确认监控运行中，且已开启 MJPEG 推流"
+            bannerOutOfWindow -> "当前为非监控时段，画面可能暂停"
+            else -> null
+        }
+        if (text == null) {
+            tvWindowBanner.visibility = View.GONE
+        } else {
+            tvWindowBanner.text = text
             tvWindowBanner.visibility = View.VISIBLE
         }
     }
@@ -144,12 +195,16 @@ class PreviewActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        pageActive = true
         val service = CameraService.instance
         if (service == null) {
-            tvWindowBanner.text = "监控服务未运行"
-            tvWindowBanner.visibility = View.VISIBLE
+            bannerServiceMissing = true
+            bannerNoFrame = false
+            bannerOutOfWindow = false
+            refreshBanner()
             return
         }
+        bannerServiceMissing = false
         service.addPreviewListener(frameListener)
         mainHandler.post(hudTicker)
         mainHandler.post(storageTicker)
@@ -158,25 +213,20 @@ class PreviewActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        pageActive = false
+        decodeScheduled = false
         mainHandler.removeCallbacks(hudTicker)
         mainHandler.removeCallbacks(storageTicker)
         mainHandler.removeCallbacks(noFrameCheck)
+        mainHandler.removeCallbacks(decodeDispatch)
+        mainHandler.removeCallbacks(decodeDeferred)
         CameraService.instance?.removePreviewListener(frameListener)
     }
 
     private fun scheduleDecode() {
-        if (decodeScheduled) return
+        if (!pageActive || decodeScheduled) return
         decodeScheduled = true
-        mainHandler.post {
-            decodeScheduled = false
-            val now = SystemClock.uptimeMillis()
-            val elapsed = now - lastDecodeAt
-            if (elapsed < MIN_DECODE_INTERVAL_MS) {
-                mainHandler.postDelayed({ doDecode() }, MIN_DECODE_INTERVAL_MS - elapsed)
-            } else {
-                doDecode()
-            }
-        }
+        mainHandler.post(decodeDispatch)
     }
 
     private fun doDecode() {

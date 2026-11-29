@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="white">#FF121212</color>
+
+    <!-- App Theme Colors（深色） -->
+    <color name="primary">#FF90CAF9</color>
+    <color name="primary_dark">#FF1E1E1E</color>
+    <color name="primary_light">#FF1A3A5C</color>
+    <color name="accent">#FFFF8A65</color>
+
+    <!-- Status Colors -->
+    <color name="status_stopped">#FFEF5350</color>
+    <color name="status_running">#FF66BB6A</color>
+    <color name="status_disabled">#FF616161</color>
+
+    <!-- Background Colors -->
+    <color name="background_light">#FF121212</color>
+    <color name="surface">#FF1E1E1E</color>
+
+    <!-- Text Colors -->
+    <color name="text_primary">#FFE0E0E0</color>
+    <color name="text_secondary">#FFB0B0B0</color>
+    <color name="text_hint">#FF757575</color>
+
+    <!-- Divider -->
+    <color name="divider">#FF333333</color>
+</resources>

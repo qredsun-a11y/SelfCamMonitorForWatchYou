@@ -26,8 +26,8 @@
             <!-- 返回按钮 -->
             <ImageButton
                 android:id="@+id/btnBack"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:src="@drawable/ic_menu_revert"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="返回"
@@ -38,8 +38,8 @@
             <Button
                 android:id="@+id/btnSelectAll"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:minHeight="0dp"
+                android:layout_height="48dp"
+                android:minHeight="48dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:text="全选"
@@ -54,8 +54,8 @@
             <Button
                 android:id="@+id/btnCancelSelect"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:minHeight="0dp"
+                android:layout_height="48dp"
+                android:minHeight="48dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:text="取消"
@@ -111,11 +111,12 @@
 
         <LinearLayout
             android:id="@+id/emptyView"
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_gravity="center"
+            android:layout_gravity="center_vertical"
             android:orientation="vertical"
-            android:gravity="center"
+            android:gravity="center_horizontal"
+            android:paddingHorizontal="24dp"
             android:visibility="gone">
 
             <ImageView
@@ -136,6 +137,8 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:maxWidth="320dp"
+                android:gravity="center"
                 android:text="启动监控后，录像将按日期自动归档到这里"
                 android:textSize="12sp"
                 android:textColor="@color/text_hint"

@@ -8,8 +8,17 @@
     <string name="yolo_iou_label">IoU 阈值</string>
     <string name="yolo_iou_hint">非极大值抑制 IoU 阈值 (0.1-0.9)</string>
     <string name="yolo_target_classes_label">检测目标类别</string>
-    <string name="yolo_target_classes_hint">逗号分隔，如: person,cat,dog 或 0,15,16</string>
-    <string name="yolo_target_classes_summary">支持: person(0), bird(14), cat(15), dog(16), horse(17), sheep(18), cow(19)</string>
+    <string name="yolo_target_classes_hint">点击展开下拉框，勾选需要检测的目标（至少保留一项）</string>
+    <string name="yolo_target_classes_summary">共 7 类可选：person(0)、bird(14)、cat(15)、dog(16)、horse(17)、sheep(18)、cow(19)；未勾选的类别不会出现在检测框中</string>
     <string name="yolo_enable_label">启用 YOLO 确认</string>
     <string name="yolo_enable_summary">开启后：帧差检测到运动 → YOLO 确认目标类别 → 触发录像/报警</string>
+    <string name="dark_boost_label">暗光增强</string>
+    <string name="dark_boost_summary">画面过暗时自动提亮输入再检测（实测暗光下置信度只有正常光照的 1/4）</string>
+
+    <!-- 多选下拉控件 -->
+    <string name="multi_select_none">未选择</string>
+    <string name="multi_select_count">已选 %1$d 项</string>
+    <string name="multi_select_all">全选</string>
+    <string name="multi_select_person_only">仅人物</string>
+    <string name="multi_select_done">完成</string>
 </resources>

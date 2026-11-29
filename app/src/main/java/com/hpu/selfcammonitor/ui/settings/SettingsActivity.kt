@@ -20,12 +20,14 @@ import android.widget.LinearLayout
 import android.widget.NumberPicker
 import android.widget.SeekBar
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.hpu.selfcammonitor.R
 import com.hpu.selfcammonitor.service.CameraService
+import com.hpu.selfcammonitor.ui.widget.MultiSelectDropdown
+import com.hpu.selfcammonitor.utils.ObjectDetector
+import com.hpu.selfcammonitor.utils.ToastUtil
 
 class SettingsActivity : AppCompatActivity() {
     private lateinit var prefs: SharedPreferences
@@ -49,11 +51,23 @@ class SettingsActivity : AppCompatActivity() {
 
     // YOLO 设置
     private lateinit var switchYoloEnable: SwitchMaterial
+    private lateinit var switchDarkBoost: SwitchMaterial
     private lateinit var seekBarYoloConfidence: SeekBar
     private lateinit var tvYoloConfidenceValue: TextView
     private lateinit var seekBarYoloIou: SeekBar
     private lateinit var tvYoloIouValue: TextView
-    private lateinit var etYoloTargetClasses: EditText
+    private lateinit var dropdownTargetClasses: MultiSelectDropdown
+
+    // 当前展示的对话框，onDestroy 时统一 dismiss，避免窗口泄漏
+    private var activeDialog: AlertDialog? = null
+
+    // 回拨开关时抑制监听，避免重复保存与广播
+    private var suppressMotionAlertListener = false
+
+    private fun showManagedDialog(builder: AlertDialog.Builder): AlertDialog {
+        activeDialog?.dismiss()
+        return builder.create().also { activeDialog = it; it.show() }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -100,11 +114,12 @@ class SettingsActivity : AppCompatActivity() {
 
         // YOLO 设置
         switchYoloEnable = findViewById(R.id.switchYoloEnable)
+        switchDarkBoost = findViewById(R.id.switchDarkBoost)
         seekBarYoloConfidence = findViewById(R.id.seekBarYoloConfidence)
         tvYoloConfidenceValue = findViewById(R.id.tvYoloConfidenceValue)
         seekBarYoloIou = findViewById(R.id.seekBarYoloIou)
         tvYoloIouValue = findViewById(R.id.tvYoloIouValue)
-        etYoloTargetClasses = findViewById(R.id.etYoloTargetClasses)
+        dropdownTargetClasses = findViewById(R.id.dropdownTargetClasses)
 
         loadSettings()
         setupListeners()
@@ -116,11 +131,12 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         findViewById<ImageView>(R.id.btnHelpSensitivity).setOnClickListener {
-            AlertDialog.Builder(this)
-                .setTitle("检测灵敏度说明")
-                .setMessage("动作识别灵敏度数值越低越敏感。\n\n数值越小，越轻微的画面变化就会触发运动检测；数值越大，需要更明显的画面变化才会触发。")
-                .setPositiveButton("知道了", null)
-                .show()
+            showManagedDialog(
+                AlertDialog.Builder(this)
+                    .setTitle("检测灵敏度说明")
+                    .setMessage("动作识别灵敏度数值越低越敏感。\n\n数值越小，越轻微的画面变化就会触发运动检测；数值越大，需要更明显的画面变化才会触发。")
+                    .setPositiveButton("知道了", null)
+            )
         }
     }
 
@@ -182,13 +198,21 @@ class SettingsActivity : AppCompatActivity() {
 
         // YOLO 设置
         switchYoloEnable.isChecked = prefs.getBoolean("yolo_enabled", true)
+        switchDarkBoost.isChecked = prefs.getBoolean("dark_boost", true)
         val confidence = prefs.getFloat("yolo_confidence_threshold", 0.5f)
         seekBarYoloConfidence.progress = (confidence * 100).toInt()
         tvYoloConfidenceValue.text = String.format("%.2f", confidence)
         val iou = prefs.getFloat("yolo_iou_threshold", 0.45f)
         seekBarYoloIou.progress = (iou * 100).toInt()
         tvYoloIouValue.text = String.format("%.2f", iou)
-        etYoloTargetClasses.setText(prefs.getString("yolo_target_classes", "person"))
+        // 检测目标类别：多选下拉回填。配置串兼容旧的「名称」与「ID」两种写法，
+        // 解析规则与 CameraService 共用 ObjectDetector.parseTargetClassSpec，避免两处漂移。
+        val targetSpec = prefs.getString("yolo_target_classes", "person") ?: "person"
+        val (targetIds, invalidIds) = ObjectDetector.parseTargetClassSpec(targetSpec)
+        if (invalidIds.isNotEmpty()) {
+            Log.w("Settings", "目标类别配置中存在无法识别的项，已忽略: $invalidIds")
+        }
+        dropdownTargetClasses.setSelected(targetIds)
     }
 
     private fun loadSupportedResolutions(cameraFacing: Int) {
@@ -281,6 +305,11 @@ class SettingsActivity : AppCompatActivity() {
             sendReloadBroadcast()
         }
 
+        switchDarkBoost.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean("dark_boost", isChecked).apply()
+            sendReloadBroadcast()
+        }
+
         seekBarYoloConfidence.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                 val value = progress / 100f
@@ -307,17 +336,28 @@ class SettingsActivity : AppCompatActivity() {
             }
         })
 
+        // 检测目标类别：勾选后即时保存并热生效，
+        // 与本页的分辨率/录像时长等下拉框行为保持一致（改完无需再点「保存设置」）
+        dropdownTargetClasses.onSelectionChanged = { ids ->
+            val spec = ObjectDetector.TARGET_CLASS_OPTIONS
+                .filter { ids.contains(it.first) }
+                .joinToString(",") { it.second }
+            prefs.edit().putString("yolo_target_classes", spec).apply()
+            sendReloadBroadcast()
+        }
+
         // 监控时间段：点击弹出时间选择器，不允许手动输入
         etStartTime.setOnClickListener { showTimePicker(etStartTime, "选择监控开始时间") }
         etEndTime.setOnClickListener { showTimePicker(etEndTime, "选择监控结束时间") }
 
         // 运动报警开关：即时保存并热生效；URL 未配置时禁止打开
         switchMotionAlert.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressMotionAlertListener) return@setOnCheckedChangeListener
             if (isChecked && etAlertUrl.text.toString().trim().isBlank()) {
-                switchMotionAlert.isChecked = false  // 回拨会再次进入本监听，走 else 分支不保存
-                Toast.makeText(
-                    this, "请先在下方配置报警接收 URL", Toast.LENGTH_SHORT
-                ).show()
+                suppressMotionAlertListener = true
+                switchMotionAlert.isChecked = false  // 不触发本监听，避免多保存一次并发广播
+                suppressMotionAlertListener = false
+                ToastUtil.show(this, "请先在下方配置报警接收 URL")
                 return@setOnCheckedChangeListener
             }
             prefs.edit().putBoolean("motion_alert_enabled", isChecked).apply()
@@ -354,6 +394,10 @@ class SettingsActivity : AppCompatActivity() {
             textSize = 22f
             setTextColor(getColor(R.color.text_primary))
             setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.CENTER_VERTICAL }
         }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -365,14 +409,15 @@ class SettingsActivity : AppCompatActivity() {
             addView(minutePicker)
         }
 
-        AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(container)
-            .setPositiveButton("确定") { _, _ ->
-                target.setText("%02d:%02d".format(hourPicker.value, minutePicker.value))
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        showManagedDialog(
+            AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(container)
+                .setPositiveButton("确定") { _, _ ->
+                    target.setText("%02d:%02d".format(hourPicker.value, minutePicker.value))
+                }
+                .setNegativeButton("取消", null)
+        )
     }
 
     private fun sendReloadBroadcast() {
@@ -402,7 +447,7 @@ class SettingsActivity : AppCompatActivity() {
         // YOLO 设置
         val yoloConfidence = seekBarYoloConfidence.progress / 100f
         val yoloIou = seekBarYoloIou.progress / 100f
-        val yoloTargetClasses = etYoloTargetClasses.text.toString().trim()
+        val yoloTargetClasses = dropdownTargetClasses.getSelectionSpec()
             .takeIf { it.isNotBlank() } ?: "person"
 
         prefs.edit()
@@ -422,14 +467,21 @@ class SettingsActivity : AppCompatActivity() {
             .putInt("continuous_segment_sec", continuousSec)
             // YOLO 设置
             .putBoolean("yolo_enabled", switchYoloEnable.isChecked)
+            .putBoolean("dark_boost", switchDarkBoost.isChecked)
             .putFloat("yolo_confidence_threshold", yoloConfidence)
             .putFloat("yolo_iou_threshold", yoloIou)
             .putString("yolo_target_classes", yoloTargetClasses)
             .apply()
 
-        Toast.makeText(this, "设置已保存", Toast.LENGTH_SHORT).show()
+        ToastUtil.show(this, "设置已保存")
         // 发送广播通知服务重新加载
         sendBroadcast(Intent("com.hpu.selfcammonitor.RELOAD_CONFIG").setPackage(packageName))
         finish()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        activeDialog?.dismiss()
+        activeDialog = null
     }
 }

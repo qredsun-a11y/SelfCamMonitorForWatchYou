@@ -29,16 +29,67 @@ class ObjectDetector(private val context: Context) {
         private const val INPUT_SIZE = 640
         private const val CONFIDENCE_THRESHOLD = 0.5f
         private const val IOU_THRESHOLD = 0.45f
-        
-        // 目标类别：person(0), bird(14), cat(15), dog(16), horse(17), sheep(18), cow(19)
-        private val TARGET_CLASSES = setOf(0, 14, 15, 16, 17, 18, 19)
-        private val CLASS_NAMES = mapOf(
+        // 跨类别二次抑制阈值：只干掉"几乎完全重合"的跨类重复框（同一目标 person+dog 双框）。
+        // 故意比用户可调的 IoU 高得多，避免误杀"人抱着狗"这类真实重叠目标。
+        private const val CROSS_CLASS_IOU_THRESHOLD = 0.75f
+
+        // 类别概率下限：过滤只看 objectness 会把"模型说几乎不是人"的框也画出来 ——
+        // 实测街景误检 objectness=0.4457 但 person 概率仅 0.0003，乘积=0.0001 → 标签 0%。
+        // 真检的类别概率通常 >0.3，误检 <0.002，两者差 2~3 个数量级。
+        // 取 0.05：比误检高 30 倍、比真检低 6 倍，留足缓冲，既不画误检框也不误杀真目标。
+        private const val MIN_CLASS_PROB = 0.05f
+
+        // 本项目只关心这 7 类。注意：当前模型仍是完整 80 类 COCO head
+        // （yolov5n-dynamic.tflite，输出 [1,25200,85]），7 类裁剪方案见 RETRAIN_7CLS.md，尚未执行。
+        // 类别筛选放在 argmax 之前：先在 7 个候选类别里挑概率最大的，
+        // 而不是先在 80 类里挑完再判断是否在白名单 ——
+        // 后者会把「分类偏了一点的真实目标」整体丢弃：模型把人脸判成 tie，
+        // 而 tie 不在白名单，这个目标就凭空消失了。
+        //
+        // 目标类别选项（ID → 名称），**唯一来源**：
+        // 设置页多选下拉的选项、候选类别集合、配置串解析全部以此为准。
+        // 顺序即展示顺序（人 → 鸟 → 猫 → 狗 → 马 → 羊 → 牛）。
+        val TARGET_CLASS_OPTIONS: List<Pair<Int, String>> = listOf(
             0 to "person", 14 to "bird", 15 to "cat", 16 to "dog",
             17 to "horse", 18 to "sheep", 19 to "cow"
         )
-        
-        // 暴露给 SettingsActivity 使用
+
+        private val TARGET_CLASSES = TARGET_CLASS_OPTIONS.map { it.first }.toSet()
+        private val CLASS_NAMES = TARGET_CLASS_OPTIONS.toMap()
+
+        // 暴露给 SettingsActivity / CameraService 使用（类别名 ↔ ID 的统一来源）
         val ALL_CLASS_NAMES = CLASS_NAMES
+
+        /**
+         * 解析目标类别配置串（"person,cat" 或 "0,15"），只认本项目支持的 7 类。
+         * 名称大小写不敏感；无法识别的项被单独返回，由调用方决定如何提示。
+         *
+         * @return 第一个元素为有效类别 ID 集合，第二个元素为被忽略的原始项。
+         */
+        fun parseTargetClassSpec(spec: String): Pair<Set<Int>, List<String>> {
+            val invalid = mutableListOf<String>()
+            val ids = spec.split(",")
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .mapNotNull { name ->
+                    val byName = CLASS_NAMES.entries
+                        .firstOrNull { it.value.equals(name, ignoreCase = true) }?.key
+                    if (byName != null) {
+                        byName
+                    } else {
+                        val byId = name.toIntOrNull()?.takeIf { it in CLASS_NAMES.keys }
+                        if (byId == null) invalid += name
+                        byId
+                    }
+                }
+                .toSet()
+            return ids to invalid
+        }
+
+        // 暗光增强的目标平均亮度：低于此值时按比例提亮输入
+        private const val DARK_TARGET_AVG_Y = 80
+        // 输入增益上限，避免过度提亮导致过曝失真
+        private const val DARK_MAX_GAIN = 3f
     }
 
     @Volatile
@@ -73,10 +124,41 @@ class ObjectDetector(private val context: Context) {
     @Volatile
     private var iouThreshold = IOU_THRESHOLD
 
+    // 实际参与 argmax 的候选类别：默认 7 类，用户在设置页选定的类别会下推到这里。
+    // 放在这里取 argmax（而不是事后 filter）的意义：
+    // 模型把人脸判成 dog 时，用户只要 person 就仍能拿到 person 的框；
+    // 若在 80 类里先取 argmax 再 filter，dog 会把 person 整个挤掉 → 检出却没框。
+    @Volatile
+    private var candidateClasses: Set<Int> = TARGET_CLASSES
+
+    // 暗光增强开关（设置页可关，便于对比验证）
+    @Volatile
+    private var darkBoostEnabled = true
+
+    // 最近一帧的亮度与输入增益：随置信度分布日志一起打印，
+    // 让「objectness 峰值」自带亮度上下文 —— 否则无法判断某帧是暗帧还是亮帧，
+    // 也就无法把「阈值卡掉目标」归因到光照。
+    @Volatile
+    private var lastAvgY = 0
+    @Volatile
+    private var lastGain = 1f
+
     fun setThresholds(confidence: Float, iou: Float) {
         confidenceThreshold = confidence.coerceIn(0.01f, 0.95f)
         iouThreshold = iou.coerceIn(0.05f, 0.95f)
         Log.d(TAG, "阈值已更新: confidence=$confidenceThreshold, iou=$iouThreshold")
+    }
+
+    /** 设置参与 argmax 的候选类别（用户在设置页勾选的类别） */
+    fun setCandidateClasses(classes: Set<Int>) {
+        candidateClasses = if (classes.isEmpty()) TARGET_CLASSES else classes
+        Log.d(TAG, "候选类别已更新: ${candidateClasses.joinToString(", ")}")
+    }
+
+    /** 暗光增强开关 */
+    fun setDarkBoostEnabled(enabled: Boolean) {
+        darkBoostEnabled = enabled
+        Log.i(TAG, "暗光增强: $enabled")
     }
     
     // 调试计数器
@@ -187,13 +269,14 @@ class ObjectDetector(private val context: Context) {
                     if (objConf > 0.3f) cnt03++
                     if (objConf > 0.5f) cnt05++
                 }
-                Log.i(TAG, "📊 置信度分布: max=${String.format("%.4f", maxObjConf)}, >0.1:$cnt01, >0.3:$cnt03, >0.5:$cnt05, 使用阈值=$confidenceThreshold")
+                Log.i(TAG, "📊 置信度分布: max=${String.format("%.4f", maxObjConf)}, >0.1:$cnt01, >0.3:$cnt03, >0.5:$cnt05, 使用阈值=$confidenceThreshold, avgY=$lastAvgY, 增益=${String.format("%.2f", lastGain)}")
             }
             detectLogCount++
 
             // 解析 YOLOv5 输出格式: [x_center, y_center, width, height, confidence, class_0...class_79]
             // 采用 objectness × classProb 作为最终得分（YOLOv5 标准做法，比单用 objectness 更准）
             val candidates = mutableListOf<DetectionResult>()
+            var lowClassProbDropped = 0
             for (i in 0 until numDetections) {
                 val baseOffset = i * elementsPerDetection
                 val xCenter = out(baseOffset + 0)
@@ -203,9 +286,12 @@ class ObjectDetector(private val context: Context) {
                 val objectness = out(baseOffset + 4)
 
                 if (objectness >= confidenceThreshold) {
+                    // 在候选类别内取 argmax（候选类别 = 设置页选定的类别，默认 7 类）：
+                    // 若先在 80 类里取 argmax 再 filter，模型把人脸判成 dog 时，
+                    // dog 会把 person 整个挤掉 → 明明检测到了目标却没有框。
                     var maxClassProb = 0f
                     var classId = -1
-                    for (c in 0 until 80) {
+                    for (c in candidateClasses) {
                         val prob = out(baseOffset + 5 + c)
                         if (prob > maxClassProb) {
                             maxClassProb = prob
@@ -213,7 +299,14 @@ class ObjectDetector(private val context: Context) {
                         }
                     }
 
-                    if (classId in TARGET_CLASSES && maxClassProb > 0) {
+                    // 类别概率下限：objectness 过线但类别概率极低（模型说"有东西但几乎不是人"）
+                    // 的候选直接丢弃，否则会画出标签 0% 的误检框。
+                    if (classId >= 0 && maxClassProb < MIN_CLASS_PROB) {
+                        lowClassProbDropped++
+                        continue
+                    }
+
+                    if (classId >= 0 && maxClassProb > 0) {
                         val x = xCenter * INPUT_SIZE
                         val y = yCenter * INPUT_SIZE
                         val w = width * INPUT_SIZE
@@ -234,8 +327,21 @@ class ObjectDetector(private val context: Context) {
                 }
             }
 
-            // NMS：按置信度降序，抑制 IoU 超阈值的重叠框（同类之间才比较）
-            results.addAll(applyNms(candidates, iouThreshold))
+            // 第一道：per-class NMS —— 用户可调 IoU，管同类去重
+            val afterClassNms = applyNms(candidates, iouThreshold)
+
+            // 第二道：跨类二次抑制 —— 固定高阈值，只去掉几乎完全重合的跨类重复框
+            val afterCrossClass = suppressCrossClassDuplicates(afterClassNms, CROSS_CLASS_IOU_THRESHOLD)
+            if (afterClassNms.size != afterCrossClass.size) {
+                Log.i(
+                    TAG, "🔁 跨类去重: ${afterClassNms.size} → ${afterCrossClass.size} " +
+                            "(${afterClassNms.map { it.className }.toSet()} 中重复的跨类框已移除)"
+                )
+            }
+            results.addAll(afterCrossClass)
+            if (lowClassProbDropped > 0 && detectLogCount % 20 == 0) {
+                Log.i(TAG, "🚫 类别概率下限过滤: 丢弃 $lowClassProbDropped 个候选 (min=${MIN_CLASS_PROB})")
+            }
             if (results.isNotEmpty()) {
                 Log.i(TAG, "🎯 NMS 后保留 ${results.size} 个目标: ${results.joinToString(", ") { "${it.className}(${String.format("%.2f", it.confidence)})" }}")
             }
@@ -265,6 +371,31 @@ class ObjectDetector(private val context: Context) {
                 }
             }
             if (!suppress) kept.add(candidate)
+        }
+        return kept
+    }
+
+    /**
+     * 跨类别二次抑制：按置信度降序，干掉与已保留框高度重合的跨类框。
+     *
+     * 与 applyNms 的区别：applyNms 只在同类内比较（用户可调 IoU）；
+     * 本方法跨类比较，但用更高的固定阈值（CROSS_CLASS_IOU_THRESHOLD），
+     * 只移除"同一个物理目标被判成两个类别"的重复框，
+     * 不误杀"人抱着狗"这类真实存在、但位置不同的重叠目标。
+     * 按置信度降序入 kept，因此同一目标保留置信度更高的类别。
+     */
+    private fun suppressCrossClassDuplicates(
+        boxes: List<DetectionResult>,
+        crossClassIouThreshold: Float
+    ): List<DetectionResult> {
+        val sorted = boxes.sortedByDescending { it.confidence }
+        val kept = mutableListOf<DetectionResult>()
+        for (candidate in sorted) {
+            val isCrossClassDup = kept.any { sel ->
+                sel.classId != candidate.classId &&
+                        computeIou(sel, candidate) > crossClassIouThreshold
+            }
+            if (!isCrossClassDup) kept.add(candidate)
         }
         return kept
     }
@@ -371,18 +502,39 @@ class ObjectDetector(private val context: Context) {
             val uBuf = uPlane.buffer; val uRowStride = uPlane.rowStride; val uPixelStride = uPlane.pixelStride
             val vBuf = vPlane.buffer; val vRowStride = vPlane.rowStride; val vPixelStride = vPlane.pixelStride
 
+            // === 平均亮度采样（每 8x8 取 1 点，开销可忽略）：用于暗光增强 ===
+            var ySum = 0L
+            var yN = 0
+            var yMin = 255
+            var yMax = 0
+            for (sy in 0 until height step 8) {
+                for (sx in 0 until width step 8) {
+                    val v = yBuf.get(sy * yRowStride + sx * yPixelStride).toInt() and 0xFF
+                    yMin = minOf(yMin, v); yMax = maxOf(yMax, v); ySum += v; yN++
+                }
+            }
+            val avgY = (ySum / yN).toInt()
+
+            // === 暗光增强 ===
+            // YOLOv5 的 objectness 是在正常光照的训练分布上学到的，
+            // 输入整体偏暗时置信度会整体崩塌 —— 实测同一台设备同一场景：
+            //   正常光照 objectness 峰值 0.64，暗光（avgY≈20）只剩 0.11~0.15，
+            //   用户阈值 0.29 会把所有目标全部卡掉，连录像都不触发。
+            // 这里按平均亮度做比例补偿，把输入拉回训练分布附近，治本而非靠调阈值硬扛。
+            val gain = if (darkBoostEnabled && avgY in 1 until DARK_TARGET_AVG_Y) {
+                (DARK_TARGET_AVG_Y.toFloat() / avgY).coerceIn(1f, DARK_MAX_GAIN)
+            } else 1f
+            lastAvgY = avgY
+            lastGain = gain
+            if (detectLogCount % 20 == 0) {
+                Log.i(TAG, "🌗 暗光增强: avgY=$avgY (min=$yMin,max=$yMax), 输入增益=${String.format("%.2f", gain)}")
+            }
+
             // === 原始平面数据诊断（前3次）：判断白屏是数据本身还是转换问题 ===
             if (debugCount < 3) {
-                var yMin = 255; var yMax = 0; var ySum = 0L; var yN = 0
-                for (sy in 0 until height step 8) {
-                    for (sx in 0 until width step 8) {
-                        val v = yBuf.get(sy * yRowStride + sx * yPixelStride).toInt() and 0xFF
-                        yMin = minOf(yMin, v); yMax = maxOf(yMax, v); ySum += v; yN++
-                    }
-                }
                 val uMid = uBuf.get((height / 4) * uRowStride + (width / 4) * uPixelStride).toInt() and 0xFF
                 val vMid = vBuf.get((height / 4) * vRowStride + (width / 4) * vPixelStride).toInt() and 0xFF
-                Log.d(TAG, "🔬 原始平面: Y[min=$yMin,max=$yMax,avg=${ySum / yN}] U[mid=$uMid] V[mid=$vMid], " +
+                Log.d(TAG, "🔬 原始平面: Y[min=$yMin,max=$yMax,avg=$avgY] U[mid=$uMid] V[mid=$vMid], " +
                         "stride Y=$yRowStride/${yPixelStride} U=$uRowStride/${uPixelStride} V=$vRowStride/${vPixelStride}")
             }
 
@@ -409,10 +561,11 @@ class ObjectDetector(private val context: Context) {
                     val vVal = (vBuf.get(vRowOffset + uvCol * vPixelStride).toInt() and 0xFF) - 128
 
                     // BT.601 limited-range: Y∈[16,235], U/V∈[16,240]
-                    val yf = 1.164f * (yVal - 16)
-                    val r = (yf + 1.596f * vVal).toInt().coerceIn(0, 255)
-                    val g = (yf - 0.391f * uVal - 0.813f * vVal).toInt().coerceIn(0, 255)
-                    val b = (yf + 2.018f * uVal).toInt().coerceIn(0, 255)
+                    // 暗光增强：整体乘输入增益，把画面拉回模型训练分布附近
+                    val yf = 1.164f * (yVal - 16) * gain
+                    val r = (yf + 1.596f * vVal * gain).toInt().coerceIn(0, 255)
+                    val g = (yf - (0.391f * uVal + 0.813f * vVal) * gain).toInt().coerceIn(0, 255)
+                    val b = (yf + 2.018f * uVal * gain).toInt().coerceIn(0, 255)
 
                     rgbArray[dy * INPUT_SIZE + dx] = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
                 }

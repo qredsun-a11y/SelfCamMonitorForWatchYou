@@ -11,11 +11,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.StreamConfigurationMap
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -46,8 +48,12 @@ import androidx.lifecycle.LifecycleService
 import com.hpu.selfcammonitor.manager.AlertManager
 import com.hpu.selfcammonitor.utils.MJPEGStreamer
 import com.hpu.selfcammonitor.utils.HybridDetector
+import com.hpu.selfcammonitor.utils.SnapshotListener
 import com.hpu.selfcammonitor.utils.DetectionResult
+import com.hpu.selfcammonitor.utils.RecordingBoxTimeline
+import com.hpu.selfcammonitor.utils.VideoBoxBurner
 import com.hpu.selfcammonitor.utils.StorageUtil
+import com.hpu.selfcammonitor.utils.ObjectDetector
 import com.hpu.selfcammonitor.ui.MainActivity
 import android.net.Uri
 import android.provider.MediaStore
@@ -59,6 +65,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 class CameraService : LifecycleService() {
@@ -99,6 +106,14 @@ class CameraService : LifecycleService() {
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
 
+    // 录像烙框：每段录像一份框时间轴，YOLO 产出快照时统一写入，Finalize 后异步转码
+    private val activeTimelines = ConcurrentHashMap<String, RecordingBoxTimeline>()
+    private val snapshotListener = SnapshotListener { snapshot ->
+        if (activeTimelines.isNotEmpty()) {
+            for (timeline in activeTimelines.values) timeline.add(snapshot)
+        }
+    }
+
     // 运动录像进行中标志：启停均在主线程串行执行，volatile 保证跨线程可见
     @Volatile
     private var isRecording = false
@@ -106,6 +121,15 @@ class CameraService : LifecycleService() {
     // 录像中"首次检测到无运动"的时间戳（0 表示尚未开始计时），用于无运动停止去抖
     @Volatile
     private var lastMotionSeenMs = 0L
+
+    // 本次录像的开录墙钟时间：无运动停止前必须录满 MIN_RECORD_DURATION_MS。
+    // 于 startClipRecording() 置位；analysis 线程读、handler 线程写，故 volatile。
+    @Volatile
+    private var recordStartMs = 0L
+
+    // "保底未满暂不停录"日志只打一次（逐帧回调会刷屏），开录时重置
+    @Volatile
+    private var loggedMinDurationHold = false
 
     // 运动录像停止定时器句柄（可取消，防止误停后续新录像）
     private var clipStopRunnable: Runnable? = null
@@ -164,10 +188,38 @@ class CameraService : LifecycleService() {
     @Volatile
     private var cameraBound = false
 
+    // ===== 优雅停止（Graceful Shutdown）=====
+    // 用户点"停止监控"时，若直接 stopService() → onDestroy() 会立刻 unbindAll()，
+    // 相机被强行拆掉，正在收尾的录像段拿不到正常 Finalize（error != 0），
+    // 结果最后一段录像被丢弃（用户感知为"停止监控后最后一段丢失"）。
+    // 改为：MainActivity 发 ACTION_STOP → 服务停录 → 等 Finalize 回调与烙框转码
+    // 全部落地 → 再 stopSelf()。
+    @Volatile
+    private var stopRequested = false
+
+    // 待收尾计数：已发出但尚未回调的 Finalize 数 + 正在进行的烙框转码数
+    // （均在主线程读写）
+    private var pendingFinalizeCount = 0
+    private var pendingBurnCount = 0
+
+    // 优雅停止超时兜底：超时仍未收尾完则强制销毁服务，避免服务卡住不退
+    private var stopWatchdog: Runnable? = null
+
     companion object {
         const val CHANNEL_ID = "camera_service_channel"
         const val NOTIFICATION_ID = 1
         const val TAG = "CameraService"
+
+        // 优雅停止指令：MainActivity 用它替代 stopService()，
+        // 让服务有机会把正在录制的最后一段收尾落地后再退出
+        const val ACTION_STOP = "com.hpu.selfcammonitor.action.STOP"
+
+        // 优雅停止最长等待时间（毫秒）：Finalize + 烙框转码
+        // 依据实测：烙框转码约为 0.36x 实时（15 秒视频转码耗时 42 秒），
+        // 30 秒的 watchdog 对稍长的录像会提前触发"强制退出"，
+        // 服务被销毁时若进程再被杀，转码就断了 → 文件卡在 IS_PENDING=1 用户看不到。
+        // 放宽到 120 秒可覆盖绝大多数场景，仍保留超时兜底防止服务永久驻留。
+        private const val GRACEFUL_STOP_TIMEOUT_MS = 120_000L
 
         // 服务运行状态标志（供界面查询，替代已弃用的 ActivityManager.getRunningServices）
         @Volatile
@@ -192,6 +244,17 @@ class CameraService : LifecycleService() {
 
         // 录像中"持续无运动"多久后停止（去抖，避免帧差单帧抖动导致录像频繁启停）
         const val MOTION_STOP_DELAY_MS = 1000L
+
+        // 运动录像最短时长：静止自动停止时不足此时长的片段直接删除（避免一堆 1~2 秒碎片）。
+        // 手动停止监控（stopRequested）的最后一段不受此限制，照常保留。
+        const val MIN_MOTION_CLIP_MS = 5000L
+
+        // 保底录制时长：开录后至少录满此时长，才允许"无运动停止"停录。
+        // 解决 MOTION_STOP_DELAY_MS(1s) 够不到 MIN_MOTION_CLIP_MS(5s) 的缺口：
+        // 动一下就停的短触发原本只录 ~2s 被删，保底录满 6s 后稳定跨过 5s 门槛。
+        // 取 6s = 门槛 5s + 1s 余量（覆盖 VideoRecordEvent.Start 相对 start() 的启动延迟）。
+        // 注意：仅约束"无运动停止"这条路径，定时器到点与手动停止不受影响。
+        const val MIN_RECORD_DURATION_MS = 6000L
     }
 
     // 待编码帧槽位：分析线程只做覆盖式投递（旧帧被新帧直接替换）。
@@ -214,6 +277,7 @@ class CameraService : LifecycleService() {
         instance = this
         // 此时 Context 已 attachBaseContext，getAssets() 可用 —— 在此创建检测器加载 YOLO 模型
         hybridDetector = HybridDetector(this)
+        hybridDetector.addSnapshotListener(snapshotListener)
         cameraExecutor = Executors.newSingleThreadExecutor()
         // 单线程编码循环：多线程并发编码无法保证完成顺序，会导致客户端帧乱序（画面回跳）；
         // 配合 pendingEncode 槽位，单线程 + 覆盖式投递天然保序且自带丢帧
@@ -289,6 +353,9 @@ class CameraService : LifecycleService() {
         val targetClassIds = parseTargetClasses(targetClassNames)
         hybridDetector.setTargetClasses(targetClassIds)
 
+        // 暗光增强开关：画面过暗时自动提亮输入，提升检测置信度
+        hybridDetector.setDarkBoostEnabled(prefs.getBoolean("dark_boost", true))
+
         // YOLO 置信度阈值
         val confidenceThreshold = prefs.getFloat("yolo_confidence_threshold", 0.5f)
         hybridDetector.setConfidenceThreshold(confidenceThreshold)
@@ -324,23 +391,49 @@ class CameraService : LifecycleService() {
     /**
      * 解析目标类别字符串为类别 ID 集合
      * 格式："person,cat,dog" 或 "0,15,16"
+     *
+     * 本项目只支持 7 类（名单以 ObjectDetector.TARGET_CLASS_OPTIONS 为唯一来源）：
+     * 名称大小写不敏感，数字 ID 只接受这 7 个。
+     * 单个非法项只跳过该项并记日志，不再让整组配置被静默丢弃；
+     * 全部非法时回退 person(0) 并记 warn —— 用户能在日志里看到真实原因。
+     *
+     * 解析规则本身在 ObjectDetector.parseTargetClassSpec 中，
+     * 与设置页多选下拉共用同一份实现，避免两处规则漂移。
      */
     private fun parseTargetClasses(classString: String): Set<Int> {
-        val classNames = mapOf(
-            "person" to 0, "bird" to 14, "cat" to 15, "dog" to 16,
-            "horse" to 17, "sheep" to 18, "cow" to 19
-        )
-        return classString.split(",").map { it.trim() }.filter { it.isNotBlank() }.mapNotNull { name ->
-            // 尝试按名称查找
-            classNames[name.toLowerCase()]?.let { return@mapNotNull it }
-            // 尝试按数字 ID 解析
-            name.toIntOrNull()?.takeIf { it in 0..79 }
-        }.toSet().ifEmpty { setOf(0) } // 默认至少检测 person
+        val classNames = ObjectDetector.ALL_CLASS_NAMES
+        val (result, invalid) = ObjectDetector.parseTargetClassSpec(classString)
+        if (invalid.isNotEmpty()) {
+            Log.w(TAG, "目标类别中存在无法识别的项，已忽略: $invalid（仅支持 ${classNames.values.joinToString(",")}）")
+        }
+        if (result.isEmpty()) {
+            Log.w(TAG, "目标类别为空或全部无法识别，回退为 person(0)")
+            return setOf(0)
+        }
+        return result
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        loadSettings()
         super.onStartCommand(intent, flags, startId)
+
+        // 优雅停止：先于一切启动逻辑处理。
+        // 此时服务已在前台运行，只停录、等待收尾落地，不再走 startForeground/startCamera。
+        if (intent?.action == ACTION_STOP) {
+            Log.d(TAG, "收到停止指令：开始优雅停止")
+            requestGracefulStop()
+            return START_NOT_STICKY
+        }
+
+        // 收到正常的启动指令：若上一轮优雅停止还没收尾完，取消它。
+        // 否则待收尾计数归零时会把用户刚启动的新一轮监控一起停掉。
+        if (stopRequested) {
+            Log.d(TAG, "收到启动指令：取消进行中的优雅停止")
+            stopRequested = false
+            stopWatchdog?.let { handler.removeCallbacks(it) }
+            stopWatchdog = null
+        }
+
+        loadSettings()
 
         // 注册配置热重载广播（RECEIVER_NOT_EXPORTED：仅接收本应用内广播，满足 Android 13+ 要求）。
         // 仅注册一次：onStartCommand 可能被重复触发（如服务已运行时再次 start）
@@ -370,7 +463,21 @@ class CameraService : LifecycleService() {
         val ipAddress = getLocalIpAddress()
         val notification = buildNotification(ipAddress)
         try {
-            startForeground(NOTIFICATION_ID, notification)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // Android 14+ 显式传 FGS 类型：无录音权限时只声明 camera，避免校验失败
+                val hasAudio = ContextCompat.checkSelfPermission(
+                    this, Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                val type = if (hasAudio) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                }
+                startForeground(NOTIFICATION_ID, notification, type)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         } catch (e: Exception) {
             // Android 14+ 从后台（如开机广播）启动 camera 类型前台服务受限时走到这里，
             // 兜底防止崩溃；正常从界面启动不受影响
@@ -431,6 +538,111 @@ class CameraService : LifecycleService() {
         return null
     }
 
+    // ===== 优雅停止 =====
+
+    /**
+     * 优雅停止：停录 → 等 Finalize 回调落地 → 等烙框转码完成 → 再 stopSelf()。
+     *
+     * 背景：原先 MainActivity 直接 stopService()，Service.onDestroy() 立刻执行
+     * cameraProvider?.unbindAll()，把相机硬拆掉。CameraX 的 Recorder 拿不到正常收尾，
+     * VideoRecordEvent.Finalize 往往带 error（如 ERROR_SOURCE_INACTIVE）或干脆不回调，
+     * 于是正在录制的最后一段要么被丢弃，要么文件卡在 IS_PENDING=1 永不出现——
+     * 用户感知就是"停止监控后最后一段丢失"。
+     *
+     * 本流程让服务自己掌控退出时机：
+     *  1. 停掉所有录像会话（等待 CameraX 正常 Finalize）
+     *  2. 每个 Finalize 回调里递减 pendingFinalizeCount，并推进烙框转码
+     *  3. 计数归零后 stopSelf()，由系统正常回收
+     * 4. 超时兜底：30 秒仍未收尾则强制退出，避免服务卡住不退
+     */
+    private fun requestGracefulStop() {
+        if (stopRequested) {
+            Log.d(TAG, "优雅停止已在进行中，忽略重复请求")
+            return
+        }
+        stopRequested = true
+        Log.d(TAG, "优雅停止：停录并等待收尾落地")
+
+        // 停掉连续分段与运动录像。两者都是"请求停止"，真正的 Finalize 是异步回调。
+        stopContinuousRecording()
+        stopMotionRecording()
+
+        // 超时兜底：CameraX 在极端情况下可能不回调 Finalize，
+        // 没有兜底会让服务永远停不下来（通知栏常驻、相机一直被占）。
+        val watchdog = Runnable {
+            Log.w(
+                TAG,
+                "优雅停止超时（${GRACEFUL_STOP_TIMEOUT_MS}ms），强制退出。" +
+                    "pendingFinalize=$pendingFinalizeCount, pendingBurn=$pendingBurnCount"
+            )
+            stopWatchdog = null
+            stopSelf()
+        }
+        stopWatchdog = watchdog
+        handler.postDelayed(watchdog, GRACEFUL_STOP_TIMEOUT_MS)
+
+        // 若当前没有待收尾任务（本来就没在录），立即退出
+        checkAndFinishStop()
+    }
+
+    /**
+     * 检查是否所有录像都已收尾落地；是则停止服务。
+     *
+     * pendingFinalizeCount：已发起录制但还没收到 Finalize 回调的数量
+     * pendingBurnCount：烙框转码进行中的数量
+     *
+     * 注意：烙框转码用 applicationContext 且在独立线程执行，服务销毁后仍能完成；
+     * 但进程被杀则无法完成，因此这里主动等待，避免"停了服务但文件还没发布"。
+     */
+    private fun checkAndFinishStop() {
+        if (!stopRequested) return
+        if (pendingFinalizeCount > 0 || pendingBurnCount > 0) return
+
+        Log.d(TAG, "优雅停止：所有录像已收尾，停止服务")
+        stopWatchdog?.let { handler.removeCallbacks(it) }
+        stopWatchdog = null
+        stopSelf()
+    }
+
+    /**
+     * 录像会话结束（收到 Finalize）：递减待收尾计数并检查是否可以退出。
+     * @param hasBurn 该段是否进入了烙框转码（转码完成后才会真正发布文件）
+     */
+    private fun onRecordingFinalized(hasBurn: Boolean) {
+        pendingFinalizeCount--
+        if (hasBurn) pendingBurnCount++
+        // 录像已封装落盘，此时解绑相机是安全的。
+        // 不解绑的话，服务在等烙框转码期间相机会持续采集 + YOLO 全速推理，白耗电也白发热。
+        releaseCameraForShutdown()
+        checkAndFinishStop()
+    }
+
+    /**
+     * 优雅停止期间释放相机（停止采集/推流/检测）。
+     *
+     * 时序安全性：必须在收到 Finalize 回调之后调用 —— 此时录像已经封装落盘，
+     * 解绑 VideoCapture 不会再触发 error Finalize。
+     * （在 stop 之前就 unbindAll 会把 Recorder 硬拆，正是"最后一段丢失"的成因，不可混用。）
+     */
+    private fun releaseCameraForShutdown() {
+        if (!stopRequested) return
+        try {
+            cameraProvider?.unbindAll()
+            cameraBound = false
+            Log.d(TAG, "优雅停止：相机已释放，等待录像收尾")
+        } catch (e: Exception) {
+            Log.w(TAG, "优雅停止：释放相机失败", e)
+        }
+    }
+
+    /**
+     * 烙框转码完成：递减待收尾计数并检查是否可以退出。
+     */
+    private fun onBurnFinished() {
+        pendingBurnCount--
+        checkAndFinishStop()
+    }
+
     // 本地预览帧监听透传（监控手机本机查看画面，进程内共享已编码帧）
     fun addPreviewListener(listener: MJPEGStreamer.FrameListener) =
         mjpegStreamer.addFrameListener(listener)
@@ -442,10 +654,16 @@ class CameraService : LifecycleService() {
         super.onDestroy()
         isRunning = false
         instance = null
+        // 清空两个 Handler 上所有排队的匿名 Runnable（延时停止、分段轮转、恢复录像等），
+        // 避免服务销毁后回调仍执行、访问已 shutdown 的 executor / 已 close 的 detector
+        handler.removeCallbacksAndMessages(null)
+        continuousSegmentHandler.removeCallbacksAndMessages(null)
         sendStatusBroadcast(false)  // 通知主界面更新状态（原实现停止时无广播，界面一直显示"运行中"）
         stopContinuousRecording()
         stopMotionRecording()
         streamServer.stop()
+        // 关闭 MJPEG 推流：停掉所有客户端推送线程，避免线程与 Service 引用泄漏
+        if (::mjpegStreamer.isInitialized) mjpegStreamer.close()
         cameraProvider?.unbindAll()
         cameraBound = false
         cameraExecutor.shutdown()
@@ -454,6 +672,11 @@ class CameraService : LifecycleService() {
         synchronized(encodeLock) { encodeLock.notifyAll() }
         encodeExecutor.shutdown()
         // 关闭混合检测器（释放 TFLite 资源）
+        hybridDetector.removeSnapshotListener(snapshotListener)
+        // 时间轴只在"已交给转码器"或"已丢弃"时才从 activeTimelines 移除。
+        // 这里残留的条目说明对应录像还没收到 Finalize（相机被硬拆的极端情况），
+        // 但此时 Service 即将销毁、无法再转码，清空仅释放内存，不影响已发布的文件。
+        activeTimelines.clear()
         hybridDetector.close()
         if (wakeLock.isHeld) wakeLock.release()
         try {
@@ -575,6 +798,12 @@ class CameraService : LifecycleService() {
                     nextEmitAt = maxOf(nextEmitAt + (1000L / targetFps), now)
                     val frameStartTs = now  // 用于统计整帧处理耗时
 
+                    // YOLO 常驻推理：只要存在活跃录像时间轴就持续推理。
+                    // 时间轴在「运动录像 VideoRecordEvent.Start」时建立、在 Finalize/丢弃时移除，
+                    // 因此该开关精确覆盖「录像进行中」这一区间 —— 静止目标同样持续出框，录像才有完整框覆盖。
+                    // 连续录像模式不建时间轴 → 恒为 false → 连续模式仍然不烙框（保持首长决策）。
+                    hybridDetector.setYoloAlwaysOn(activeTimelines.isNotEmpty())
+
                     // 根据录像模式处理 - 使用混合检测器（帧差预检测 + YOLO 确认）
                     when (recordMode) {
                         MODE_CONTINUOUS -> {
@@ -624,9 +853,17 @@ class CameraService : LifecycleService() {
                                         if (!hasMotion) {
                                             val nowMs = System.currentTimeMillis()
                                             if (lastMotionSeenMs == 0L) lastMotionSeenMs = nowMs
-                                            if (nowMs - lastMotionSeenMs >= MOTION_STOP_DELAY_MS) {
-                                                Log.i(TAG, "⏹️ 持续无运动 ${MOTION_STOP_DELAY_MS}ms，停止录像")
+                                            // 保底时长：录满 MIN_RECORD_DURATION_MS 才允许无运动停录，
+                                            // 避免"动一下就停"的短触发只录 ~2s 被 5s 门槛删掉白录。
+                                            val recordedMs = nowMs - recordStartMs
+                                            if (nowMs - lastMotionSeenMs >= MOTION_STOP_DELAY_MS &&
+                                                recordedMs >= MIN_RECORD_DURATION_MS) {
+                                                Log.i(TAG, "⏹️ 持续无运动 ${MOTION_STOP_DELAY_MS}ms 且已录满 ${recordedMs}ms，停止录像")
                                                 stopMotionRecordingAsync()
+                                            } else if (nowMs - lastMotionSeenMs >= MOTION_STOP_DELAY_MS &&
+                                                !loggedMinDurationHold) {
+                                                Log.d(TAG, "⏳ 无运动已满 ${MOTION_STOP_DELAY_MS}ms，但未达保底时长（${recordedMs}/${MIN_RECORD_DURATION_MS}ms），继续录制")
+                                                loggedMinDurationHold = true
                                             }
                                         } else {
                                             lastMotionSeenMs = 0L  // 仍在运动，重置无运动计时
@@ -646,9 +883,16 @@ class CameraService : LifecycleService() {
                                     if (!hasMotion) {
                                         val nowMs = System.currentTimeMillis()
                                         if (lastMotionSeenMs == 0L) lastMotionSeenMs = nowMs
-                                        if (nowMs - lastMotionSeenMs >= MOTION_STOP_DELAY_MS) {
-                                            Log.i(TAG, "⏹️ 持续无运动 ${MOTION_STOP_DELAY_MS}ms，停止录像(仅帧差)")
+                                        // 与 YOLO 路径一致：录满保底时长才允许无运动停录
+                                        val recordedMs = nowMs - recordStartMs
+                                        if (nowMs - lastMotionSeenMs >= MOTION_STOP_DELAY_MS &&
+                                            recordedMs >= MIN_RECORD_DURATION_MS) {
+                                            Log.i(TAG, "⏹️ 持续无运动 ${MOTION_STOP_DELAY_MS}ms 且已录满 ${recordedMs}ms，停止录像(仅帧差)")
                                             stopMotionRecordingAsync()
+                                        } else if (nowMs - lastMotionSeenMs >= MOTION_STOP_DELAY_MS &&
+                                            !loggedMinDurationHold) {
+                                            Log.d(TAG, "⏳ 无运动已满 ${MOTION_STOP_DELAY_MS}ms，但未达保底时长（${recordedMs}/${MIN_RECORD_DURATION_MS}ms），继续录制(仅帧差)")
+                                            loggedMinDurationHold = true
                                         }
                                     } else {
                                         lastMotionSeenMs = 0L
@@ -910,6 +1154,76 @@ class CameraService : LifecycleService() {
         return hour * 60 + minute
     }
 
+    /**
+     * 录像成功后的统一收尾。
+     * 有框：保持 IS_PENDING=1，交给转码器烙框并写入完成后再发布；
+     * 无框：直接发布。转码失败也发布原始视频，避免用户丢失录像。
+     *
+     * @return true 表示已进入烙框转码（转码完成后才会真正发布文件）
+     */
+    private fun finalizeRecording(fileName: String, uri: Uri?): Boolean {
+        val timeline = activeTimelines.remove(fileName)
+        if (uri == null) {
+            Log.w(TAG, "录像完成但未查到 Uri: $fileName")
+            return false
+        }
+        if (timeline != null && timeline.hasAnyBoxes()) {
+            Log.d(TAG, "录像含 ${timeline.size()} 条框记录，提交烙框: $fileName")
+            // 传 applicationContext + 回调在主线程执行：转码线程不持有 Service，
+            // 服务销毁后仍能用 application 级 Context 完成发布，避免丢录像
+            VideoBoxBurner.submit(applicationContext, uri, timeline) { ok ->
+                if (!ok) StorageUtil.markPendingComplete(applicationContext, uri)
+                StorageUtil.updateDuration(applicationContext, uri)
+                Log.d(TAG, "录像收尾完成: $fileName, 带框=$ok")
+                onBurnFinished()
+            }
+            return true
+        }
+        Log.d(
+            TAG, "录像无框（时间轴=${timeline?.size() ?: -1} 条），跳过烙框: $fileName"
+        )
+        StorageUtil.markPendingComplete(this, uri)
+        StorageUtil.updateDuration(this, uri)
+        return false
+    }
+
+    /**
+     * 录像异常结束：清理时间轴，并按文件实际内容决定丢弃还是保留。
+     *
+     * 原实现一律 deletePending，把"有内容但收尾异常"的录像整段丢掉——
+     * 这正是"停止监控后最后一段丢失"的直接原因之一（相机被 unbindAll 强行拆开时，
+     * CameraX 常带 error 回调，但文件其实已经写入了有效数据）。
+     * 现在：文件有内容就照常发布（用户至少能拿到这一段），空文件才删 MediaStore 空记录。
+     */
+    private fun discardRecording(fileName: String, uri: Uri?) {
+        activeTimelines.remove(fileName)
+        if (uri == null) return
+        if (StorageUtil.hasContent(this, uri)) {
+            Log.w(TAG, "录像异常结束但文件有内容，保留并发布: $fileName")
+            StorageUtil.markPendingComplete(this, uri)
+            StorageUtil.updateDuration(this, uri)
+        } else {
+            StorageUtil.deletePending(this, uri)
+        }
+    }
+
+    /**
+     * 运动录像过短：静止自动停止产生的不足 MIN_MOTION_CLIP_MS 的碎片直接删除（记录+文件）。
+     * 手动停止监控时（stopRequested）由调用方跳过本函数，最后一段照常保留。
+     *
+     * @return true 表示已删除，调用方据此跳过后续烙框/发布
+     */
+    private fun deleteShortMotionClip(fileName: String, uri: Uri?, durationMs: Long): Boolean {
+        activeTimelines.remove(fileName)  // 时间轴一并清掉，避免烙框线程拿不到时间轴卡住
+        if (uri == null) {
+            Log.w(TAG, "短录像无 Uri，仅清时间轴: $fileName, duration=$durationMs ms")
+            return true
+        }
+        val ok = StorageUtil.deleteVideoCompletely(this, uri, fileName)
+        Log.w(TAG, "运动录像过短已删除: $fileName, duration=$durationMs ms, 删除成功=$ok")
+        return true  // 无论 MediaStore 删除结果如何，都不再发布这段（避免碎片残留）
+    }
+
     private fun startClipRecording() {
         // 统一切到主线程执行：录像的启停、停止定时器、Finalize 回调均在主线程串行，
         // 消除相机分析线程与主线程之间的状态竞态（原实现 Start 事件异步置位，
@@ -917,6 +1231,8 @@ class CameraService : LifecycleService() {
         handler.post {
             if (isRecording) return@post
             if (!isRunning) return@post
+            // 优雅停止进行中：不再开新录像，否则会拉高待收尾计数、让停止一直等下去
+            if (stopRequested) return@post
             val vc = videoCapture
             if (vc == null) {
                 Log.w(TAG, "startClipRecording: videoCapture 为 null，无法开始录像")
@@ -929,6 +1245,9 @@ class CameraService : LifecycleService() {
             ).setContentValues(values).build()
             // 代数计数：本段录像的"身份证"，迟到的旧会话事件凭此失效
             val gen = ++clipGeneration
+
+            // 登记待收尾计数：本段一定会回调一次 Finalize，优雅停止据此等待文件落地
+            pendingFinalizeCount++
 
             val pending = vc.output
                 .prepareRecording(this, outputOptions)
@@ -945,35 +1264,47 @@ class CameraService : LifecycleService() {
                 .start(ContextCompat.getMainExecutor(this)) { recordEvent ->
                     when (recordEvent) {
                         is VideoRecordEvent.Start -> {
+                            // 录像真正开始才建时间轴，让 PTS=0 与墙钟起点对齐
+                            activeTimelines[fileName] = RecordingBoxTimeline()
                             Log.d(TAG, "运动录像开始（含音频）: $fileName")
                         }
                         is VideoRecordEvent.Finalize -> {
-                            // 仅处理当前代的事件，防止迟到的旧会话 Finalize 误清新会话状态
+                            // UI 状态复位仅处理当前代，防止迟到的旧会话 Finalize 误清新会话状态。
+                            // 注意：无运动停止走 stopMotionRecording() 会先 clipGeneration++，
+                            // 因此不能用 gen 判断拦住下面的文件处理，否则录像永不烙框、IS_PENDING 永不清除。
                             if (gen == clipGeneration) {
                                 isRecording = false
-                                val uri = StorageUtil.findUriByFileName(this, fileName)
-                                if (recordEvent.error != 0) {
-                                    // 录制失败：删除 MediaStore 中的空记录
-                                    if (uri != null) StorageUtil.deletePending(this, uri)
-                                    Log.e(TAG, "运动录像失败: $fileName, error=${recordEvent.error}")
-                                    notifyRecordError()  // 通知主界面"录像存储"标红
-                                } else {
-                                    // 清除 IS_PENDING，使视频在相册可见
-                                    if (uri != null) {
-                                        StorageUtil.markPendingComplete(this, uri)
-                                        StorageUtil.updateDuration(this, uri)
-                                    } else {
-                                        Log.w(TAG, "运动录像完成但未查到 Uri: $fileName")
-                                    }
-                                    Log.d(TAG, "运动录像完成: $fileName, uri=$uri")
+                            }
+                            // 烙框/失败清理按文件名操作，与代次无关：每段 Finalize 都要处理自己的文件
+                            val uri = StorageUtil.findUriByFileName(this, fileName)
+                            var hasBurn = false
+                            if (recordEvent.error != 0) {
+                                discardRecording(fileName, uri)
+                                Log.e(TAG, "运动录像失败: $fileName, error=${recordEvent.error}")
+                                if (gen == clipGeneration) notifyRecordError()  // 仅当前代才提示界面
+                            } else {
+                                // 最短时长门槛（仅运动录像）：静止自动停止的碎片不足 5 秒直接删。
+                                // 手动停止监控（stopRequested）的最后一段不受限，照常保留。
+                                val durationMs = recordEvent.recordingStats.recordedDurationNanos / 1_000_000L
+                                val deleted = !stopRequested && durationMs < MIN_MOTION_CLIP_MS &&
+                                        deleteShortMotionClip(fileName, uri, durationMs)
+                                if (!deleted) {
+                                    hasBurn = finalizeRecording(fileName, uri)
+                                    Log.d(TAG, "运动录像完成: $fileName, uri=$uri, duration=${durationMs}ms")
                                 }
                             }
+                            // 通知优雅停止流程：本段已收尾（若进入烙框，则等转码完成再计数归零）
+                            // 删除短片段同样要调用，保证 pendingFinalizeCount 归零、服务能正常退出
+                            onRecordingFinalized(hasBurn)
                         }
                     }
                 }
             recording = pending
             // 同步置位，闭紧「检查-置位」窗口，防止运动连续触发时重复创建录制会话
             isRecording = true
+            // 记录开录时刻：无运动停止前必须录满 MIN_RECORD_DURATION_MS 保底时长
+            recordStartMs = System.currentTimeMillis()
+            loggedMinDurationHold = false
             // 录像刚开始：重置无运动去抖计时，避免沿用上一段的残留值导致刚开就停
             lastMotionSeenMs = 0L
 
@@ -1008,6 +1339,8 @@ class CameraService : LifecycleService() {
     private fun startNewContinuousSegment() {
         if (!continuousRecording) return
         if (currentSegmentRecording != null) return  // 已有分段在录，避免重复创建
+        // 优雅停止进行中：不再开新分段，否则会拉高待收尾计数、让停止一直等下去
+        if (stopRequested) return
         if (!isWithinTimeWindow()) {
             // 非监控时段不开新分段（continuousRecording 标志保留，时段恢复后自动续录）
             Log.d(TAG, "非监控时段，暂不开启连续录像分段")
@@ -1025,6 +1358,9 @@ class CameraService : LifecycleService() {
             contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         ).setContentValues(values).build()
 
+        // 登记待收尾计数：本段一定会回调一次 Finalize，优雅停止据此等待文件落地
+        pendingFinalizeCount++
+
         val pending = vc.output
             .prepareRecording(this, outputOptions)
             .apply {
@@ -1036,14 +1372,18 @@ class CameraService : LifecycleService() {
             .start(ContextCompat.getMainExecutor(this)) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
+                        // 连续录像模式不烙框（首长决策）：不建时间轴，
+                        // 因此即便运动报警开关打开、检测线程在跑，YOLO 快照也不会写进连续段，
+                        // 连续段最终走"无框直接发布"路径
                         Log.d(TAG, "连续录像分段开始: $fileName")
                     }
                     is VideoRecordEvent.Finalize -> {
                         val uri = StorageUtil.findUriByFileName(this, fileName)
+                        var hasBurn = false
                         if (event.error != 0) {
-                            // 写入失败：删除 MediaStore 空记录并停止录像循环，
-                            // 避免无限失败重试占用 CPU（原实现无论成败都开下一段）
-                            if (uri != null) StorageUtil.deletePending(this, uri)
+                            // 写入失败：停止录像循环，避免无限失败重试占用 CPU
+                            // （原实现无论成败都开下一段）；文件有内容则保留发布，不丢用户录像
+                            discardRecording(fileName, uri)
                             Log.e(TAG, "连续录像分段失败: $fileName, error=${event.error}")
                             continuousRecording = false
                             currentSegmentRecording = null
@@ -1051,13 +1391,7 @@ class CameraService : LifecycleService() {
                             segmentRotateRunnable = null
                             showRecordError("录像出错已停止（错误码 ${event.error}），请检查存储空间")
                         } else {
-                            // 清除 IS_PENDING，写入时长，使分段在相册可见
-                            if (uri != null) {
-                                StorageUtil.markPendingComplete(this, uri)
-                                StorageUtil.updateDuration(this, uri)
-                            } else {
-                                Log.w(TAG, "连续录像分段完成但未查到 Uri: $fileName")
-                            }
+                            hasBurn = finalizeRecording(fileName, uri)
                             Log.d(TAG, "连续录像分段完成: $fileName, uri=$uri")
                             // 分段结束后，若仍处于连续录像模式且在监控时段内，启动下一段
                             // （非监控时段由分析线程在时段恢复后自动续录）
@@ -1065,6 +1399,8 @@ class CameraService : LifecycleService() {
                                 startNewContinuousSegment()
                             }
                         }
+                        // 通知优雅停止流程：本段已收尾
+                        onRecordingFinalized(hasBurn)
                     }
                 }
             }

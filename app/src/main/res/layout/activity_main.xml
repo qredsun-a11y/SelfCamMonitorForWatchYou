@@ -116,8 +116,10 @@
 
                     <TextView
                         android:id="@+id/tvResolution"
-                        android:layout_width="128dp"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:minWidth="112dp"
+                        android:maxWidth="168dp"
                         android:text="分辨率: --"
                         android:textSize="14sp"
                         android:textColor="@color/text_secondary"
@@ -146,8 +148,10 @@
 
                     <TextView
                         android:id="@+id/tvFps"
-                        android:layout_width="128dp"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:minWidth="112dp"
+                        android:maxWidth="168dp"
                         android:text="帧率: -- fps"
                         android:textSize="14sp"
                         android:textColor="@color/text_secondary"

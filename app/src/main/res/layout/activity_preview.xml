@@ -81,7 +81,7 @@
                 android:layout_height="wrap_content"
                 android:text="-- fps"
                 android:textColor="#B3FFFFFF"
-                android:textSize="11sp" />
+                android:textSize="12sp" />
 
             <TextView
                 android:id="@+id/tvStorage"
@@ -90,17 +90,20 @@
                 android:layout_marginStart="12dp"
                 android:text="剩余 --"
                 android:textColor="#B3FFFFFF"
-                android:textSize="11sp" />
+                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 
     <!-- 时间窗提示横幅 -->
     <TextView
         android:id="@+id/tvWindowBanner"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
         android:layout_marginTop="64dp"
+        android:layout_marginStart="24dp"
+        android:layout_marginEnd="24dp"
+        android:gravity="center"
         android:paddingHorizontal="16dp"
         android:paddingVertical="6dp"
         android:background="#88FFB300"

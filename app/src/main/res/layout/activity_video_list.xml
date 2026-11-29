@@ -24,8 +24,8 @@
             <!-- 返回按钮（普通模式） -->
             <ImageButton
                 android:id="@+id/btnBack"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:src="@drawable/ic_menu_revert"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="返回"
@@ -38,8 +38,8 @@
             <Button
                 android:id="@+id/btnSelectAll"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:minHeight="0dp"
+                android:layout_height="48dp"
+                android:minHeight="48dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:text="全选"
@@ -68,8 +68,8 @@
             <Button
                 android:id="@+id/btnCancelSelect"
                 android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:minHeight="0dp"
+                android:layout_height="48dp"
+                android:minHeight="48dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:text="取消"
@@ -147,7 +147,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:hint="输入文件名关键词"
-                android:singleLine="true"
+                android:maxLines="1"
                 android:imeOptions="actionSearch"
                 android:inputType="text"
                 android:textSize="14sp"
@@ -159,12 +159,11 @@
 
             <ImageButton
                 android:id="@+id/btnClearSearch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:src="@drawable/ic_close"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="清除"
-                android:padding="6dp"
                 android:visibility="gone" />
         </LinearLayout>
     </androidx.cardview.widget.CardView>

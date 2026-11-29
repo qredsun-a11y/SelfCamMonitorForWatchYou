@@ -229,13 +229,36 @@ class MJPEGStreamer {
     @Volatile
     private var lastFrameTime: Long = 0
 
+    @Volatile
+    private var closed = false
+
     fun addClient(outputStream: OutputStream) {
+        if (closed) {
+            try { outputStream.close() } catch (_: Exception) {}
+            return
+        }
         val info = ClientInfo(outputStream)
         removedClients.remove(info)
         clients[outputStream] = info
         // 为每个客户端启动一个推送线程
         pushExecutor.submit { clientPushLoop(info) }
         Log.d(TAG, "addClient done, total=${clients.size}")
+    }
+
+    /**
+     * 关闭推流：标记所有客户端退出、唤醒等待中的推送线程、关闭线程池。
+     * 服务 onDestroy 必须调用，否则客户端推送线程常驻并持有 Service/OutputStream 引用。
+     */
+    fun close() {
+        if (closed) return
+        closed = true
+        clients.values.forEach { info ->
+            removedClients.add(info)
+            synchronized(info.frameLock) { info.frameLock.notifyAll() }
+        }
+        clients.clear()
+        pushExecutor.shutdownNow()
+        Log.d(TAG, "MJPEGStreamer closed")
     }
 
     fun removeClient(outputStream: OutputStream) {
@@ -304,11 +327,6 @@ class MJPEGStreamer {
      * 只更新每个客户端的 pendingFrame，不阻塞。
      */
     fun pushFrame(jpegData: ByteArray) {
-        if (jpegData.size < 1000) {
-            Log.d(TAG, "Skipping small frame (size=${jpegData.size})")
-            return
-        }
-
         // 存储最新帧，供 /snapshot 端点使用（即使没有 MJPEG 客户端也存）
         latestJpeg.set(jpegData)
         lastFrameTime = System.currentTimeMillis()
@@ -322,6 +340,11 @@ class MJPEGStreamer {
         }
 
         if (clients.isEmpty()) return
+        // 小帧（纯黑/低分辨率）只喂本地预览与 /snapshot，不推给网络客户端
+        if (jpegData.size < 1000) {
+            Log.d(TAG, "Skipping small frame for network clients (size=${jpegData.size})")
+            return
+        }
 
         val boxLines = if (overlay != null) {
             "X-Boxes: ${overlay.json}\r\nX-Detected-At: ${overlay.detectedAtMs}\r\nX-Box-Size: ${overlay.size}\r\n"

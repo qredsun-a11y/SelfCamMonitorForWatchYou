@@ -1,7 +1,9 @@
 package com.hpu.selfcammonitor.utils
 
+import android.app.RecoverableSecurityException
 import android.content.ContentValues
 import android.content.Context
+import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -97,9 +99,9 @@ object StorageUtil {
             } finally {
                 try { retriever.release() } catch (_: Exception) {}
             }
+            // 只写时长；SIZE 由 MediaStore/底层文件自行维护，写 0 会导致存储统计恒为 0
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DURATION, durationMs)
-                put(MediaStore.Video.Media.SIZE, 0L)  // 交由 MediaStore 自行统计
             }
             context.contentResolver.update(uri, values, null, null)
             Log.d(TAG, "更新录像时长: $uri, duration=${durationMs}ms")
@@ -115,6 +117,81 @@ object StorageUtil {
             Log.w(TAG, "已删除失败录像记录: $uri")
         } catch (e: Exception) {
             Log.e(TAG, "删除失败录像记录异常: $uri", e)
+        }
+    }
+
+    /**
+     * 彻底删除录像：MediaStore 记录 + 磁盘文件都删掉。
+     *
+     * deletePending() 只删索引不删文件，会留下孤立 mp4；本函数用于"按时长自动清理"
+     * 这类必须真正释放空间的场景。
+     * 安全约束：只删 DISPLAY_NAME 匹配且 RELATIVE_PATH 落在本 App 目录下的文件，
+     * 绝不误删其它应用的视频。
+     *
+     * @return 是否删除了 MediaStore 记录
+     */
+    fun deleteVideoCompletely(context: Context, uri: Uri, fileName: String): Boolean {
+        // 删除前先读出真实路径（删记录后 cursor 就没了）
+        var absPath: String? = null
+        val projection = arrayOf(MediaStore.Video.Media.DATA, MediaStore.Video.Media.RELATIVE_PATH)
+        try {
+            context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val rel = c.getString(c.getColumnIndexOrThrow(MediaStore.Video.Media.RELATIVE_PATH))
+                    // 只处理本 App 目录，且文件名一致，防止误删
+                    if (rel == null || !rel.startsWith(RELATIVE_PATH)) {
+                        Log.w(TAG, "拒绝删除非本 App 目录录像: $uri, rel=$rel")
+                        return false
+                    }
+                    absPath = c.getString(c.getColumnIndexOrThrow(MediaStore.Video.Media.DATA))
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "查询待删录像路径失败: $uri", e)
+        }
+
+        // 关键：录像刚 Finalize 时 IS_PENDING=1，文件仍被 CameraX 持有。
+        // 不先清 pending 就 delete() 会失败（实测留下孤立 mp4）→ 先置 0 释放。
+        markPendingComplete(context, uri)
+
+        val deleted = try {
+            context.contentResolver.delete(uri, null, null) > 0
+        } catch (e: Exception) {
+            Log.e(TAG, "删除录像记录异常: $uri", e)
+            false
+        }
+
+        // 记录删掉后再删物理文件；用绝对路径 + 文件名双重校验
+        if (deleted && absPath != null) {
+            try {
+                val file = java.io.File(absPath!!)
+                if (file.exists() && file.name == fileName && file.delete()) {
+                    Log.w(TAG, "已彻底删除短录像(记录+文件): $fileName")
+                } else {
+                    Log.w(TAG, "录像记录已删但文件未删: $absPath")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "删除录像文件异常: $absPath", e)
+            }
+        }
+        return deleted
+    }
+
+    /**
+     * 判断录像文件是否真的有内容（字节数 > 0）。
+     *
+     * 用于「录像异常结束」时决定是丢弃还是保留：
+     * MediaStore 在 IS_PENDING 阶段的 SIZE 字段可能尚未回填，
+     * 因此直接用 openFileDescriptor 拿真实文件大小，比查 SIZE 可靠。
+     */
+    fun hasContent(context: Context, uri: Uri): Boolean {
+        return try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { fd ->
+                fd.statSize > 0
+            } ?: false
+        } catch (e: Exception) {
+            Log.w(TAG, "读取录像文件大小失败: $uri", e)
+            false
         }
     }
 
@@ -201,15 +278,33 @@ object StorageUtil {
         }
     }
 
-    /** 删除一条录像（直接删 MediaStore 记录，系统相册同步消失） */
-    fun deleteVideo(context: Context, uri: Uri): Boolean {
+    /** 删除结果：Deleted=已删除；NeedAuth=需用户授权（带 IntentSender）；Failed=失败 */
+    sealed class DeleteResult {
+        object Deleted : DeleteResult()
+        data class NeedAuth(val sender: IntentSender) : DeleteResult()
+        object Failed : DeleteResult()
+    }
+
+    /**
+     * 删除一条录像（直接删 MediaStore 记录，系统相册同步消失）。
+     * Android 10+ 对非本 App 归属的条目会抛 RecoverableSecurityException，
+     * 此时返回 NeedAuth，由调用方拉起系统授权后再重试。
+     */
+    fun deleteVideoDetailed(context: Context, uri: Uri): DeleteResult {
         return try {
             val rows = context.contentResolver.delete(uri, null, null)
             Log.i(TAG, "删除录像 $uri, rows=$rows")
-            rows > 0
+            if (rows > 0) DeleteResult.Deleted else DeleteResult.Failed
+        } catch (e: RecoverableSecurityException) {
+            Log.i(TAG, "删除录像需用户授权: $uri")
+            DeleteResult.NeedAuth(e.userAction.actionIntent.intentSender)
         } catch (e: Exception) {
             Log.e(TAG, "删除录像失败: $uri", e)
-            false
+            DeleteResult.Failed
         }
     }
+
+    /** 兼容旧调用：仅判断是否删除成功，授权场景返回 false */
+    fun deleteVideo(context: Context, uri: Uri): Boolean =
+        deleteVideoDetailed(context, uri) is DeleteResult.Deleted
 }

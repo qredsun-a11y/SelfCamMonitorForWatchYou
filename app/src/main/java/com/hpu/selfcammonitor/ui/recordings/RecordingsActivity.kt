@@ -11,9 +11,9 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.IntentSenderRequest
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.documentfile.provider.DocumentFile
@@ -23,6 +23,8 @@ import com.hpu.selfcammonitor.R
 import com.hpu.selfcammonitor.ui.video.VideoListActivity
 import com.hpu.selfcammonitor.utils.DateFolder
 import com.hpu.selfcammonitor.utils.StorageUtil
+import com.hpu.selfcammonitor.utils.StorageUtil.DeleteResult
+import com.hpu.selfcammonitor.utils.ToastUtil
 import com.hpu.selfcammonitor.utils.VideoItem
 import java.io.InputStream
 
@@ -46,6 +48,32 @@ class RecordingsActivity : AppCompatActivity() {
     private var folderList: List<DateFolder> = emptyList()
     private var isSelectMode = false
     private val selectedFolders = mutableSetOf<DateFolder>()
+
+    // 当前展示的对话框，onDestroy 时统一 dismiss，避免窗口泄漏
+    private var activeDialog: AlertDialog? = null
+
+    // 需用户授权后才能删除的录像（Android 10+ 非本 App 归属条目）
+    private var pendingDeleteUris = mutableListOf<Uri>()
+
+    private val deletePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && pendingDeleteUris.isNotEmpty()) {
+            var ok = 0
+            for (uri in pendingDeleteUris) if (StorageUtil.deleteVideo(this, uri)) ok++
+            pendingDeleteUris.clear()
+            ToastUtil.show(this, "已删除 $ok 个视频")
+            exitSelectMode()
+            loadFolderList()
+        } else {
+            pendingDeleteUris.clear()
+        }
+    }
+
+    private fun showManagedDialog(builder: AlertDialog.Builder): AlertDialog {
+        activeDialog?.dismiss()
+        return builder.create().also { activeDialog = it; it.show() }
+    }
 
     private val pickDocumentLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let { exportSelectedFolders(it) }
@@ -90,17 +118,27 @@ class RecordingsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         loadFolderList()
-        adapter.updateData(folderList)
-        updateFileCountDisplay()
-        updateEmptyState()
     }
 
-    /** 从 MediaStore 查询所有录像，按日期聚合成 DateFolder */
+    // 代次号防止旧的后台查询结果覆盖新结果
+    private var loadGeneration = 0
+
+    /** 从 MediaStore 查询所有录像并聚合，查询放后台，结果回主线程统一刷新 */
     private fun loadFolderList() {
-        val videos = StorageUtil.queryVideos(this)
-        folderList = videos.groupBy { it.dateFolder }
-            .map { (date, items) -> DateFolder(date, items) }
-            .sortedByDescending { it.date }
+        val gen = ++loadGeneration
+        Thread {
+            val videos = StorageUtil.queryVideos(this)
+            val groups = videos.groupBy { it.dateFolder }
+                .map { (date, items) -> DateFolder(date, items) }
+                .sortedByDescending { it.date }
+            runOnUiThread {
+                if (isFinishing || isDestroyed || gen != loadGeneration) return@runOnUiThread
+                folderList = groups
+                adapter.updateData(folderList)
+                updateFileCountDisplay()
+                updateEmptyState()
+            }
+        }.start()
     }
 
     private fun setupAdapter() {
@@ -187,41 +225,74 @@ class RecordingsActivity : AppCompatActivity() {
         val toDelete = selectedFolders.toSet()
         if (toDelete.isEmpty()) return
         val total = toDelete.sumOf { it.count }
-        AlertDialog.Builder(this)
-            .setTitle("确认删除")
-            .setMessage("删除 ${toDelete.size} 天的 $total 个视频？系统相册中也会同步消失。")
-            .setPositiveButton("删除") { _, _ ->
-                var ok = 0
-                for (folder in toDelete) {
-                    for (video in folder.videos) if (StorageUtil.deleteVideo(this, video.uri)) ok++
+        showManagedDialog(
+            AlertDialog.Builder(this)
+                .setTitle("确认删除")
+                .setMessage("删除 ${toDelete.size} 天的 $total 个视频？系统相册中也会同步消失。")
+                .setPositiveButton("删除") { _, _ ->
+                    // 批量删除放后台，避免大量 ContentResolver.delete 阻塞主线程
+                    Thread {
+                        var ok = 0
+                        var authSender: android.content.IntentSender? = null
+                        val needAuth = mutableListOf<android.net.Uri>()
+                        for (folder in toDelete) {
+                            for (video in folder.videos) {
+                                when (val result = StorageUtil.deleteVideoDetailed(this, video.uri)) {
+                                    is DeleteResult.Deleted -> ok++
+                                    is DeleteResult.NeedAuth -> {
+                                        needAuth.add(video.uri)
+                                        if (authSender == null) authSender = result.sender
+                                    }
+                                    is DeleteResult.Failed -> Unit
+                                }
+                            }
+                        }
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (authSender != null) {
+                                pendingDeleteUris.clear()
+                                pendingDeleteUris.addAll(needAuth)
+                                deletePermissionLauncher.launch(
+                                    IntentSenderRequest.Builder(authSender!!).build()
+                                )
+                            } else {
+                                ToastUtil.show(this, "已删除 $ok 个视频")
+                                exitSelectMode()
+                                loadFolderList()
+                            }
+                        }
+                    }.start()
                 }
-                Toast.makeText(this, "已删除 $ok 个视频", Toast.LENGTH_SHORT).show()
-                exitSelectMode()
-                loadFolderList()
-                adapter.updateData(folderList)
-                updateFileCountDisplay()
-                updateEmptyState()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+                .setNegativeButton("取消", null)
+        )
     }
 
     private fun showExportFolderSelector() {
-        AlertDialog.Builder(this)
-            .setTitle("选择导出位置")
-            .setMessage("将选中的 ${selectedFolders.size} 天的视频导出到外部存储")
-            .setPositiveButton("选择文件夹") { _, _ -> pickDocumentLauncher.launch(null) }
-            .setNegativeButton("取消", null)
-            .show()
+        showManagedDialog(
+            AlertDialog.Builder(this)
+                .setTitle("选择导出位置")
+                .setMessage("将选中的 ${selectedFolders.size} 天的视频导出到外部存储")
+                .setPositiveButton("选择文件夹") { _, _ -> pickDocumentLauncher.launch(null) }
+                .setNegativeButton("取消", null)
+        )
     }
 
     private fun showExportProgressDialog(message: String): AlertDialog {
         val density = resources.displayMetrics.density
-        val progressBar = ProgressBar(this).apply { isIndeterminate = true }
+        val progressBar = ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
         val textView = TextView(this).apply {
             text = message
             textSize = 16f
             setPadding((24 * density).toInt(), 0, 0, 0)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -232,43 +303,55 @@ class RecordingsActivity : AppCompatActivity() {
             addView(progressBar)
             addView(textView)
         }
-        return AlertDialog.Builder(this).setView(container).setCancelable(false).create().apply { show() }
+        return AlertDialog.Builder(this).setView(container).setCancelable(true).create().also {
+            activeDialog = it
+            it.show()
+        }
     }
 
     private fun exportSelectedFolders(treeUri: Uri) {
-        if (selectedFolders.isEmpty()) return
-        val allVideos = selectedFolders.flatMap { it.videos }
-        if (allVideos.isEmpty()) { Toast.makeText(this, "所选日期没有视频", Toast.LENGTH_SHORT).show(); return }
+        val snapshot = selectedFolders.toList()
+        if (snapshot.isEmpty()) return
+        val allVideos = snapshot.flatMap { it.videos }
+        if (allVideos.isEmpty()) { ToastUtil.show(this, "所选日期没有视频"); return }
 
         val progress = showExportProgressDialog("正在导出 ${allVideos.size} 个视频...")
         val rootDocument = DocumentFile.fromTreeUri(this, treeUri)
         if (rootDocument == null) {
             progress.dismiss()
-            Toast.makeText(this, "无法访问目标文件夹", Toast.LENGTH_SHORT).show()
+            ToastUtil.show(this, "无法访问目标文件夹")
             return
         }
 
-        var success = 0
-        val failed = mutableListOf<String>()
-        for (folder in selectedFolders) {
-            val targetFolder = rootDocument.findFile(folder.date) ?: rootDocument.createDirectory(folder.date)
-            if (targetFolder == null) {
-                folder.videos.forEach { failed.add("${folder.date}/${it.name}") }
-                continue
-            }
-            for (video in folder.videos) {
-                try {
-                    if (copyUriToDocument(video, targetFolder)) success++ else failed.add("${folder.date}/${video.name}")
-                } catch (e: Exception) {
-                    failed.add("${folder.date}/${video.name}")
+        // 文件复制放后台线程，避免多/大视频阻塞主线程导致 ANR
+        Thread {
+            var success = 0
+            val failed = mutableListOf<String>()
+            for (folder in snapshot) {
+                val targetFolder = rootDocument.findFile(folder.date) ?: rootDocument.createDirectory(folder.date)
+                if (targetFolder == null) {
+                    folder.videos.forEach { failed.add("${folder.date}/${it.name}") }
+                    continue
+                }
+                for (video in folder.videos) {
+                    try {
+                        if (copyUriToDocument(video, targetFolder)) success++ else failed.add("${folder.date}/${video.name}")
+                    } catch (e: Exception) {
+                        failed.add("${folder.date}/${video.name}")
+                    }
                 }
             }
-        }
-        progress.dismiss()
-        val message = if (failed.isEmpty()) "成功导出 $success 个文件"
-        else "成功导出 $success 个文件，失败：${failed.joinToString(limit = 5)}"
-        AlertDialog.Builder(this).setTitle("导出完成").setMessage(message)
-            .setPositiveButton("确定") { _, _ -> exitSelectMode() }.show()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                progress.dismiss()
+                val message = if (failed.isEmpty()) "成功导出 $success 个文件"
+                else "成功导出 $success 个文件，失败：${failed.joinToString(limit = 5)}"
+                showManagedDialog(
+                    AlertDialog.Builder(this).setTitle("导出完成").setMessage(message)
+                        .setPositiveButton("确定") { _, _ -> exitSelectMode() }
+                )
+            }
+        }.start()
     }
 
     private fun copyUriToDocument(video: VideoItem, targetDir: DocumentFile): Boolean {
@@ -293,5 +376,11 @@ class RecordingsActivity : AppCompatActivity() {
             Log.e("Export", "导出失败: ${video.name}", e)
             false
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        activeDialog?.dismiss()
+        activeDialog = null
     }
 }

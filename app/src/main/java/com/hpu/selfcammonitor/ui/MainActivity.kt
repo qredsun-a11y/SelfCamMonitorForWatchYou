@@ -11,6 +11,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.StatFs
+import android.graphics.Rect
+import android.content.res.ColorStateList
+import android.view.TouchDelegate
 import android.provider.Settings
 import android.text.Spannable
 import android.view.View
@@ -19,7 +22,6 @@ import android.text.style.ForegroundColorSpan
 import android.widget.Button
 import android.widget.ImageButton
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -28,6 +30,7 @@ import androidx.core.content.ContextCompat
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.hpu.selfcammonitor.service.CameraService
 import com.hpu.selfcammonitor.utils.FileSizeFormatter
+import com.hpu.selfcammonitor.utils.ToastUtil
 import com.hpu.selfcammonitor.R
 import com.hpu.selfcammonitor.ui.recordings.RecordingsActivity
 import com.hpu.selfcammonitor.ui.settings.SettingsActivity
@@ -63,15 +66,15 @@ class MainActivity : AppCompatActivity() {
                 // 通知权限：Android 13+ 未授予时前台服务通知不显示，提示但不阻断启动
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     permissions[Manifest.permission.POST_NOTIFICATIONS] == false) {
-                    Toast.makeText(this, "建议授予通知权限，否则通知栏看不到监控状态", Toast.LENGTH_LONG).show()
+                    ToastUtil.show(this, "建议授予通知权限，否则通知栏看不到监控状态", longDuration = true)
                 }
                 // 录音权限非强制：未授予时录像不含音频
                 if (permissions[Manifest.permission.RECORD_AUDIO] == false) {
-                    Toast.makeText(this, "未授予录音权限，录像将不含音频", Toast.LENGTH_SHORT).show()
+                    ToastUtil.show(this, "未授予录音权限，录像将不含音频")
                 }
                 startCameraService()
             } else {
-                Toast.makeText(this, "需要相机权限才能运行", Toast.LENGTH_SHORT).show()
+                ToastUtil.show(this, "需要相机权限才能运行")
             }
         }
 
@@ -137,6 +140,19 @@ class MainActivity : AppCompatActivity() {
         // 按钮仅在"服务运行 + MJPEG 推流开启"时可见（见 updateUI / switchMjpeg 监听），无需点击校验
         btnPreview.setOnClickListener {
             startActivity(Intent(this, PreviewActivity::class.java))
+        }
+        // 预览是小胶囊按钮，视觉尺寸不变，用 TouchDelegate 把点击热区扩到 48dp
+        btnPreview.post {
+            val target = btnPreview
+            val parent = target.parent as? android.view.View ?: return@post
+            val rect = Rect()
+            target.getHitRect(rect)
+            val extra = ((48 * resources.displayMetrics.density) - rect.height()) / 2
+            if (extra > 0) {
+                rect.top -= extra.toInt()
+                rect.bottom += extra.toInt()
+                parent.touchDelegate = TouchDelegate(rect, target)
+            }
         }
 
         switchContinuous = findViewById(R.id.switch_continuous)
@@ -259,7 +275,7 @@ class MainActivity : AppCompatActivity() {
                     moveTaskToBack(true)
                 } else {
                     // 第一次按下，显示提示
-                    Toast.makeText(this@MainActivity, "再按一次返回桌面", Toast.LENGTH_SHORT).show()
+                    ToastUtil.show(this@MainActivity, "再按一次返回桌面")
                     lastBackPressedTime = currentTime
                 }
             }
@@ -279,6 +295,7 @@ class MainActivity : AppCompatActivity() {
         unregisterReceiver(statusReceiver)
         unregisterReceiver(fpsReceiver)
         unregisterReceiver(recordErrorReceiver)
+        storageExecutor.shutdownNow()
     }
 
     // ---------- 权限相关 ----------
@@ -313,7 +330,7 @@ class MainActivity : AppCompatActivity() {
                 try {
                     startActivity(intent)
                 } catch (e: Exception) {
-                    Toast.makeText(this, "请手动在设置中忽略电池优化", Toast.LENGTH_LONG).show()
+                    ToastUtil.show(this, "请手动在设置中忽略电池优化", longDuration = true)
                 }
             }
         }
@@ -327,13 +344,30 @@ class MainActivity : AppCompatActivity() {
         } else {
             startService(intent)
         }
-        Toast.makeText(this, "服务已启动", Toast.LENGTH_SHORT).show()
+        ToastUtil.show(this, "服务已启动")
         updateUI(true)
     }
 
     private fun stopCameraService() {
-        val intent = Intent(this, CameraService::class.java)
-        stopService(intent)
+        // 优雅停止：发 ACTION_STOP 让服务先停录、等录像 Finalize 与烙框转码落地，
+        // 再由服务自行 stopSelf()。直接 stopService() 会立刻 onDestroy → unbindAll()，
+        // 相机被硬拆导致正在录制的最后一段拿不到正常 Finalize，
+        // 用户侧表现为"停止监控后最后一段丢失"。
+        val intent = Intent(this, CameraService::class.java).apply {
+            action = CameraService.ACTION_STOP
+        }
+        // 服务未在运行时无需发指令（发过去反而会拉起一个新实例），这里直接忽略即可
+        if (CameraService.isRunning) {
+            try {
+                // 用 startService 而非 startForegroundService：服务已在前台运行，
+                // startForegroundService 会要求 5 秒内再次调用 startForeground，
+                // 而停止分支不走前台流程，反而可能触发 ForegroundServiceDidNotStartInTimeException
+                startService(intent)
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "发送停止指令失败，回退为直接停止", e)
+                stopService(Intent(this, CameraService::class.java))
+            }
+        }
         updateUI(false)
     }
 
@@ -343,10 +377,10 @@ class MainActivity : AppCompatActivity() {
     private fun updateUI(running: Boolean) {
         if (running) {
             tvStatus.text = "服务运行中"
-            tvStatus.setTextColor(getColor(android.R.color.holo_green_dark))
+            tvStatus.setTextColor(getColor(R.color.status_running))
         } else {
             tvStatus.text = "服务已停止"
-            tvStatus.setTextColor(getColor(android.R.color.holo_red_dark))
+            tvStatus.setTextColor(getColor(R.color.status_stopped))
             tvFps.text = "帧率: -- fps"
             tvCameraFacing.text = "摄像头: --"
             tvResolution.text = "分辨率: --"
@@ -367,19 +401,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateButtonAppearance(running: Boolean) {
+        val onPrimary = ColorStateList.valueOf(getColor(R.color.white))
+        // 用 backgroundTint 而非 setBackgroundColor，保留 Material3 圆角与波纹
         if (running) {
-            // 服务运行时：启动按钮置灰，停止按钮正常
-            btnStart.setBackgroundColor(getColor(android.R.color.darker_gray))
-            btnStart.setTextColor(getColor(android.R.color.white))
-            btnStop.setBackgroundColor(getColor(android.R.color.holo_red_dark))
-            btnStop.setTextColor(getColor(android.R.color.white))
+            btnStart.backgroundTintList = ColorStateList.valueOf(getColor(R.color.status_disabled))
+            btnStop.backgroundTintList = ColorStateList.valueOf(getColor(R.color.status_stopped))
         } else {
-            // 服务停止时：启动按钮正常，停止按钮置灰
-            btnStart.setBackgroundColor(getColor(android.R.color.holo_green_dark))
-            btnStart.setTextColor(getColor(android.R.color.white))
-            btnStop.setBackgroundColor(getColor(android.R.color.darker_gray))
-            btnStop.setTextColor(getColor(android.R.color.white))
+            btnStart.backgroundTintList = ColorStateList.valueOf(getColor(R.color.status_running))
+            btnStop.backgroundTintList = ColorStateList.valueOf(getColor(R.color.status_disabled))
         }
+        btnStart.setTextColor(onPrimary)
+        btnStop.setTextColor(onPrimary)
     }
 
     override fun onResume() {
@@ -387,9 +419,16 @@ class MainActivity : AppCompatActivity() {
         updateStorageInfo()
     }
 
+    // 存储统计复用单线程池，避免每次新建裸线程；代次号防止回调乱序覆盖
+    private val storageExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "storage-info").apply { isDaemon = true }
+    }
+    private var storageGeneration = 0
+
     private fun updateStorageInfo() {
+        val gen = ++storageGeneration
         // 从 MediaStore 统计录像总大小（放到后台线程，避免卡 UI）
-        Thread {
+        storageExecutor.execute {
             val totalSize = try {
                 com.hpu.selfcammonitor.utils.StorageUtil.queryVideos(this).sumOf { it.size }
             } catch (e: Exception) {
@@ -402,13 +441,14 @@ class MainActivity : AppCompatActivity() {
             } ?: Long.MAX_VALUE
             if (freeBytes > storageFullThresholdBytes) storageFull = false
             runOnUiThread {
+                if (isDestroyed || gen != storageGeneration) return@runOnUiThread
                 if (storageFull) {
                     // 数字+计量单位+（已满）红色，"录像存储: "标签保持原色
                     val sizeStr = FileSizeFormatter.format(totalSize)
                     val text = "录像存储: $sizeStr（已满）"
                     val span = SpannableString(text)
                     span.setSpan(
-                        ForegroundColorSpan(getColor(android.R.color.holo_red_dark)),
+                        ForegroundColorSpan(getColor(R.color.status_stopped)),
                         "录像存储: ".length, text.length,
                         Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
@@ -417,7 +457,7 @@ class MainActivity : AppCompatActivity() {
                     tvStorage.text = "录像存储: ${FileSizeFormatter.format(totalSize)}"
                 }
             }
-        }.start()
+        }
     }
 
 }

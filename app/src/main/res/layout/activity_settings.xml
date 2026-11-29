@@ -92,8 +92,9 @@
 
                     <TextView
                         android:id="@+id/tvFpsValue"
-                        android:layout_width="60dp"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:minWidth="60dp"
                         android:text="16 fps"
                         android:textSize="14sp"
                         android:textColor="@color/text_primary" />
@@ -143,9 +144,11 @@
 
                     <ImageView
                         android:id="@+id/btnHelpSensitivity"
-                        android:layout_width="18dp"
-                        android:layout_height="18dp"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:scaleType="centerInside"
                         android:src="@drawable/ic_menu_help"
+                        android:background="?attr/selectableItemBackgroundBorderless"
                         android:contentDescription="帮助" />
                 </LinearLayout>
 
@@ -167,8 +170,9 @@
 
                     <TextView
                         android:id="@+id/tvSensitivityValue"
-                        android:layout_width="40dp"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:minWidth="40dp"
                         android:text="50"
                         android:textSize="14sp"
                         android:textColor="@color/text_primary" />
@@ -388,8 +392,9 @@
 
                     <TextView
                         android:id="@+id/tvYoloConfidenceValue"
-                        android:layout_width="50dp"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:minWidth="50dp"
                         android:text="0.50"
                         android:textSize="14sp"
                         android:textColor="@color/text_primary" />
@@ -430,35 +435,77 @@
 
                     <TextView
                         android:id="@+id/tvYoloIouValue"
-                        android:layout_width="50dp"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:minWidth="50dp"
                         android:text="0.45"
                         android:textSize="14sp"
                         android:textColor="@color/text_primary" />
                 </LinearLayout>
 
-                <!-- YOLO 目标类别输入 -->
-                <com.google.android.material.textfield.TextInputLayout
+                <!-- YOLO 目标类别（多选下拉） -->
+                <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    style="@style/Widget.SelfCamMonitor.TextInput.Outlined"
-                    android:hint="@string/yolo_target_classes_label"
-                    android:layout_marginBottom="4dp">
+                    android:text="@string/yolo_target_classes_label"
+                    android:textSize="14sp"
+                    android:textColor="@color/text_secondary"
+                    android:layout_marginBottom="4dp" />
 
-                    <com.google.android.material.textfield.TextInputEditText
-                        android:id="@+id/etYoloTargetClasses"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:inputType="text" />
-                </com.google.android.material.textfield.TextInputLayout>
+                <com.hpu.selfcammonitor.ui.widget.MultiSelectDropdown
+                    android:id="@+id/dropdownTargetClasses"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/yolo_target_classes_hint"
+                    android:textSize="12sp"
+                    android:textColor="@color/text_secondary"
+                    android:layout_marginTop="4dp" />
 
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="@string/yolo_target_classes_summary"
-                    android:textSize="11sp"
+                    android:textSize="12sp"
                     android:textColor="@color/text_secondary"
-                    android:layout_marginTop="4dp" />
+                    android:layout_marginTop="2dp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:layout_marginTop="12dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/dark_boost_label"
+                            android:textSize="16sp"
+                            android:textColor="@color/text_primary" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/dark_boost_summary"
+                            android:textSize="12sp"
+                            android:textColor="@color/text_secondary" />
+                    </LinearLayout>
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/switchDarkBoost"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
 
             </LinearLayout>
         </androidx.cardview.widget.CardView>
