@@ -32,6 +32,12 @@ class MJPEGStreamer {
         const val BOUNDARY = "MYBOUNDARY"
         private const val TAG = "MJPEGStreamer"
 
+        /**
+         * 进程级单例：CameraService 负责推帧，WebService 负责网络读取，
+         * 两者共用同一实例。不随 CameraService 销毁而 close()，否则监控一停预览资源即释放。
+         */
+        val INSTANCE: MJPEGStreamer by lazy { MJPEGStreamer() }
+
         fun yuv420888ToNv21(image: ImageProxy): ByteArray? {
             val width = image.width
             val height = image.height

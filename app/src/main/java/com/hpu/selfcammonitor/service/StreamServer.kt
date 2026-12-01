@@ -7,7 +7,10 @@ import java.io.PipedOutputStream
 import android.util.Base64
 import com.hpu.selfcammonitor.utils.MJPEGStreamer
 
-class StreamServer(port: Int = 8080) : NanoHTTPD(port) {
+class StreamServer(
+    port: Int = 8080,
+    private val configApi: ConfigApi? = null
+) : NanoHTTPD(port) {
 
     private lateinit var mjpegStreamer: MJPEGStreamer
 
@@ -21,6 +24,15 @@ class StreamServer(port: Int = 8080) : NanoHTTPD(port) {
     }
 
     override fun serve(session: IHTTPSession?): Response {
+        // 配置页与配置接口分流给 ConfigApi：走独立的 web_admin_hash 认证，
+        // 不经过下面预览流的 Basic Auth（两者凭据体系分离）。
+        if (session != null && configApi != null) {
+            val uri = session.uri
+            if (uri == "/setting" || uri.startsWith("/api/")) {
+                return configApi.handle(session)
+            }
+        }
+
         // 增加 username 和 password 属性验证
         // 认证检查
         if (username != null && password != null) {

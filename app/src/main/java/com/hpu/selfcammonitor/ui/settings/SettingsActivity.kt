@@ -1,7 +1,5 @@
 package com.hpu.selfcammonitor.ui.settings
 
-import android.content.Intent
-import android.content.SharedPreferences
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.hardware.camera2.CameraCharacteristics
@@ -27,11 +25,11 @@ import com.hpu.selfcammonitor.R
 import com.hpu.selfcammonitor.service.CameraService
 import com.hpu.selfcammonitor.ui.widget.MultiSelectDropdown
 import com.hpu.selfcammonitor.utils.ObjectDetector
+import com.hpu.selfcammonitor.utils.SettingsRepository
 import com.hpu.selfcammonitor.utils.SmbUploader
 import com.hpu.selfcammonitor.utils.ToastUtil
 
 class SettingsActivity : AppCompatActivity() {
-    private lateinit var prefs: SharedPreferences
     private lateinit var spResolution: AutoCompleteTextView
     private lateinit var spCameraFacing: AutoCompleteTextView
     private lateinit var seekBarFps: SeekBar
@@ -84,18 +82,16 @@ class SettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
 
-        prefs = getSharedPreferences("camera_prefs", MODE_PRIVATE)
-
         spCameraFacing = findViewById(R.id.spinnerCameraFacing)
         val facingLabels = resources.getStringArray(R.array.camera_facing_labels)
         spCameraFacing.setAdapter(
             ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, facingLabels)
         )
-        spCameraFacing.setText(facingLabels[prefs.getInt("camera_facing", 0)], false)
+        spCameraFacing.setText(facingLabels[SettingsRepository.get(this, "camera_facing") as Int], false)
 
         spResolution = findViewById(R.id.spinnerResolution)
         // 动态加载支持的分辨率（按所选镜头朝向枚举）
-        loadSupportedResolutions(prefs.getInt("camera_facing", 0))
+        loadSupportedResolutions(SettingsRepository.get(this, "camera_facing") as Int)
         seekBarFps = findViewById(R.id.seekBarFps)
         tvFpsValue = findViewById(R.id.tvFpsValue)
         seekBarSensitivity = findViewById(R.id.seekBarSensitivity)
@@ -159,6 +155,30 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnSmbTest).setOnClickListener { testSmbConnection() }
+        findViewById<Button>(R.id.btnResetWebPassword).setOnClickListener { confirmResetWebPassword() }
+    }
+
+    /**
+     * Web 改完配置后回到本页要看到最新值，避免用旧值覆盖新值。
+     * 用 onResume 重载而非仅 onCreate——设置页可能前台停留期间被 Web 改动。
+     */
+    override fun onResume() {
+        super.onResume()
+        loadSettings()
+    }
+
+    /** 应急重置 Web 配置页密码：本地物理持有手机视为已授权，免输旧密码 */
+    private fun confirmResetWebPassword() {
+        showManagedDialog(
+            AlertDialog.Builder(this)
+                .setTitle("重置 Web 配置页密码")
+                .setMessage("重置后，访问 /setting 会要求重新设置一个新密码（默认密码将临时恢复）。确定继续？")
+                .setPositiveButton("确定重置") { _, _ ->
+                    SettingsRepository.resetWebPassword(this)
+                    ToastUtil.show(this, "已重置，Web 配置页将要求重新设置密码")
+                }
+                .setNegativeButton("取消", null)
+        )
     }
 
     /**
@@ -178,18 +198,21 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    /** 把 SMB 输入框内容写入 SharedPreferences，供测试连接及录像服务读取。 */
+    /** 把 SMB 输入框内容写入 Repository，供测试连接及录像服务读取。 */
     private fun persistSmbSettings() {
-        prefs.edit()
-            .putBoolean("lan_sync_enabled", switchLanSync.isChecked)
-            .putString("smb_host", etSmbHost.text.toString().trim())
-            .putInt("smb_port", etSmbPort.text.toString().trim().toIntOrNull() ?: 445)
-            .putString("smb_share", etSmbShare.text.toString().trim())
-            .putString("smb_path", etSmbPath.text.toString().trim().ifBlank { "WatchYou/videos" })
-            .putString("smb_user", etSmbUser.text.toString().trim())
-            .putString("smb_pass", etSmbPass.text.toString())
-            .putString("smb_domain", etSmbDomain.text.toString().trim())
-            .apply()
+        SettingsRepository.apply(
+            this,
+            mapOf(
+                "lan_sync_enabled" to switchLanSync.isChecked,
+                "smb_host" to etSmbHost.text.toString().trim(),
+                "smb_port" to (etSmbPort.text.toString().trim().toIntOrNull() ?: 445),
+                "smb_share" to etSmbShare.text.toString().trim(),
+                "smb_path" to etSmbPath.text.toString().trim().ifBlank { "WatchYou/videos" },
+                "smb_user" to etSmbUser.text.toString().trim(),
+                "smb_pass" to etSmbPass.text.toString(),
+                "smb_domain" to etSmbDomain.text.toString().trim()
+            )
+        )
     }
 
     /**
@@ -213,63 +236,66 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun loadSettings() {
-        var fps = prefs.getInt("fps", 10)
-        if (fps > 30) fps = 30
+        // 统一从 Repository 读（含敏感项明文），与 Web 共用同一读取入口。
+        val s = SettingsRepository.snapshotForApp(this)
+        fun bool(key: String) = s[key] as? Boolean ?: false
+        fun int(key: String, def: Int = 0) = (s[key] as? Number)?.toInt() ?: def
+        fun flt(key: String, def: Float = 0f) = (s[key] as? Number)?.toFloat() ?: def
+        fun str(key: String, def: String = "") = s[key] as? String ?: def
+
+        val fps = int("fps", 10).coerceAtMost(30)
         seekBarFps.progress = fps
         tvFpsValue.text = "${seekBarFps.progress} fps"
 
-        seekBarSensitivity.progress = prefs.getInt("sensitivity", 15).coerceIn(0, 50)
+        seekBarSensitivity.progress = int("sensitivity", 15).coerceIn(0, 50)
         tvSensitivityValue.text = seekBarSensitivity.progress.toString()
 
-        switchBoot.isChecked = prefs.getBoolean("boot_start", false)
+        switchBoot.isChecked = bool("boot_start")
         // URL 为空时强制回退为关：防止历史上被打开、但 URL 后来被清空的配置残留
-        if (prefs.getBoolean("motion_alert_enabled", false) &&
-            prefs.getString("alert_url", "")?.isNotBlank() == true) {
-            switchMotionAlert.isChecked = true
-        }
-        etAlertUrl.setText(prefs.getString("alert_url", ""))
-        etAlertQuiet.setText(prefs.getInt("alert_quiet", 30).toString())
-        etStartTime.setText(prefs.getString("monitor_start", ""))
-        etEndTime.setText(prefs.getString("monitor_end", ""))
-        etUsername.setText(prefs.getString("http_user", ""))
-        etPassword.setText(prefs.getString("http_pass", ""))
+        switchMotionAlert.isChecked = bool("motion_alert_enabled") && str("alert_url").isNotBlank()
+        etAlertUrl.setText(str("alert_url"))
+        etAlertQuiet.setText(int("alert_quiet", 30).toString())
+        etStartTime.setText(str("monitor_start"))
+        etEndTime.setText(str("monitor_end"))
+        etUsername.setText(str("http_user"))
+        etPassword.setText(str("http_pass"))
 
         // 局域网 SMB 备份
-        switchLanSync.isChecked = prefs.getBoolean("lan_sync_enabled", false)
-        etSmbHost.setText(prefs.getString("smb_host", ""))
-        etSmbPort.setText(prefs.getInt("smb_port", 445).toString())
-        etSmbShare.setText(prefs.getString("smb_share", ""))
-        etSmbPath.setText(prefs.getString("smb_path", "WatchYou/videos"))
-        etSmbUser.setText(prefs.getString("smb_user", ""))
-        etSmbPass.setText(prefs.getString("smb_pass", ""))
-        etSmbDomain.setText(prefs.getString("smb_domain", ""))
+        switchLanSync.isChecked = bool("lan_sync_enabled")
+        etSmbHost.setText(str("smb_host"))
+        etSmbPort.setText(int("smb_port", 445).toString())
+        etSmbShare.setText(str("smb_share"))
+        etSmbPath.setText(str("smb_path", "WatchYou/videos"))
+        etSmbUser.setText(str("smb_user"))
+        etSmbPass.setText(str("smb_pass"))
+        etSmbDomain.setText(str("smb_domain"))
 
         // 加载运动录像时长（秒）
-        val motionSec = prefs.getInt("motion_clip_sec", CameraService.Companion.DEFAULT_MOTION_CLIP_SEC)
+        val motionSec = int("motion_clip_sec", CameraService.Companion.DEFAULT_MOTION_CLIP_SEC)
         val motionValues = resources.getStringArray(R.array.motion_duration_values)
         val motionLabels = resources.getStringArray(R.array.motion_duration_labels)
         val motionIndex = motionValues.indexOf(motionSec.toString())
         if (motionIndex >= 0) spinnerMotionDuration.setText(motionLabels[motionIndex], false)
 
         // 加载连续录像分段时长（秒）
-        val continuousSec = prefs.getInt("continuous_segment_sec", CameraService.Companion.DEFAULT_CONTINUOUS_SEGMENT_SEC)
+        val continuousSec = int("continuous_segment_sec", CameraService.Companion.DEFAULT_CONTINUOUS_SEGMENT_SEC)
         val continuousValues = resources.getStringArray(R.array.continuous_duration_values)
         val continuousLabels = resources.getStringArray(R.array.continuous_duration_labels)
         val continuousIndex = continuousValues.indexOf(continuousSec.toString())
         if (continuousIndex >= 0) spinnerContinuousDuration.setText(continuousLabels[continuousIndex], false)
 
         // YOLO 设置
-        switchYoloEnable.isChecked = prefs.getBoolean("yolo_enabled", true)
-        switchDarkBoost.isChecked = prefs.getBoolean("dark_boost", true)
-        val confidence = prefs.getFloat("yolo_confidence_threshold", 0.2f).coerceIn(0f, 0.7f)
+        switchYoloEnable.isChecked = bool("yolo_enabled")
+        switchDarkBoost.isChecked = bool("dark_boost")
+        val confidence = flt("yolo_confidence_threshold", 0.2f).coerceIn(0f, 0.7f)
         seekBarYoloConfidence.progress = (confidence * 100).toInt()
         tvYoloConfidenceValue.text = String.format("%.2f", confidence)
-        val iou = prefs.getFloat("yolo_iou_threshold", 0.45f)
+        val iou = flt("yolo_iou_threshold", 0.45f)
         seekBarYoloIou.progress = (iou * 100).toInt()
         tvYoloIouValue.text = String.format("%.2f", iou)
         // 检测目标类别：多选下拉回填。配置串兼容旧的「名称」与「ID」两种写法，
         // 解析规则与 CameraService 共用 ObjectDetector.parseTargetClassSpec，避免两处漂移。
-        val targetSpec = prefs.getString("yolo_target_classes", "person") ?: "person"
+        val targetSpec = str("yolo_target_classes", "person")
         val (targetIds, invalidIds) = ObjectDetector.parseTargetClassSpec(targetSpec)
         if (invalidIds.isNotEmpty()) {
             Log.w("Settings", "目标类别配置中存在无法识别的项，已忽略: $invalidIds")
@@ -321,7 +347,7 @@ class SettingsActivity : AppCompatActivity() {
             ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, resolutionItems)
         )
 
-        val savedRes = prefs.getString("resolution", "640x480") ?: "640x480"
+        val savedRes = SettingsRepository.get(this, "resolution") as? String ?: "640x480"
         val index = resolutionItems.indexOf(savedRes).coerceAtLeast(0)
         spResolution.setText(resolutionItems[index], false)
     }
@@ -350,26 +376,22 @@ class SettingsActivity : AppCompatActivity() {
         spinnerMotionDuration.setOnItemClickListener { _, _, position, _ ->
             val values = resources.getStringArray(R.array.motion_duration_values)
             val seconds = values[position].toInt()
-            prefs.edit().putInt("motion_clip_sec", seconds).apply()
-            sendReloadBroadcast()   // 实时通知服务生效
+            SettingsRepository.patch(this, "motion_clip_sec", seconds)
         }
 
         spinnerContinuousDuration.setOnItemClickListener { _, _, position, _ ->
             val values = resources.getStringArray(R.array.continuous_duration_values)
             val seconds = values[position].toInt()
-            prefs.edit().putInt("continuous_segment_sec", seconds).apply()
-            sendReloadBroadcast()
+            SettingsRepository.patch(this, "continuous_segment_sec", seconds)
         }
 
         // YOLO 设置监听器
         switchYoloEnable.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean("yolo_enabled", isChecked).apply()
-            sendReloadBroadcast()
+            SettingsRepository.patch(this, "yolo_enabled", isChecked)
         }
 
         switchDarkBoost.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean("dark_boost", isChecked).apply()
-            sendReloadBroadcast()
+            SettingsRepository.patch(this, "dark_boost", isChecked)
         }
 
         seekBarYoloConfidence.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -380,8 +402,7 @@ class SettingsActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(seekBar: SeekBar) {}
             override fun onStopTrackingTouch(seekBar: SeekBar) {
                 val value = seekBar.progress / 100f
-                prefs.edit().putFloat("yolo_confidence_threshold", value).apply()
-                sendReloadBroadcast()
+                SettingsRepository.patch(this@SettingsActivity, "yolo_confidence_threshold", value)
             }
         })
 
@@ -393,8 +414,7 @@ class SettingsActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(seekBar: SeekBar) {}
             override fun onStopTrackingTouch(seekBar: SeekBar) {
                 val value = seekBar.progress / 100f
-                prefs.edit().putFloat("yolo_iou_threshold", value).apply()
-                sendReloadBroadcast()
+                SettingsRepository.patch(this@SettingsActivity, "yolo_iou_threshold", value)
             }
         })
 
@@ -404,8 +424,7 @@ class SettingsActivity : AppCompatActivity() {
             val spec = ObjectDetector.TARGET_CLASS_OPTIONS
                 .filter { ids.contains(it.first) }
                 .joinToString(",") { it.second }
-            prefs.edit().putString("yolo_target_classes", spec).apply()
-            sendReloadBroadcast()
+            SettingsRepository.patch(this, "yolo_target_classes", spec)
         }
 
         // 监控时间段：点击弹出时间选择器，不允许手动输入
@@ -422,17 +441,15 @@ class SettingsActivity : AppCompatActivity() {
                 ToastUtil.show(this, "请先在下方配置报警接收 URL")
                 return@setOnCheckedChangeListener
             }
-            prefs.edit().putBoolean("motion_alert_enabled", isChecked).apply()
-            sendReloadBroadcast()
+            SettingsRepository.patch(this, "motion_alert_enabled", isChecked)
         }
 
         // SMB 开关即时生效；地址等文本项随「保存设置」落盘
         switchLanSync.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean("lan_sync_enabled", isChecked).apply()
+            SettingsRepository.patch(this, "lan_sync_enabled", isChecked)
             if (isChecked && (etSmbHost.text.toString().isBlank() || etSmbShare.text.toString().isBlank())) {
                 ToastUtil.show(this, "请填写服务器地址和共享目录")
             }
-            sendReloadBroadcast()
         }
     }
 
@@ -491,12 +508,6 @@ class SettingsActivity : AppCompatActivity() {
         )
     }
 
-    private fun sendReloadBroadcast() {
-        val intent = Intent("com.hpu.selfcammonitor.RELOAD_CONFIG")
-        intent.setPackage(packageName)  // 显式广播：防系统过滤隐式广播
-        sendBroadcast(intent)
-    }
-
     private fun saveSettings() {
         // 下拉框取值：读取显示文本并反查对应索引
         val resolution = spResolution.text.toString()
@@ -509,46 +520,43 @@ class SettingsActivity : AppCompatActivity() {
         val continuousValues = resources.getStringArray(R.array.continuous_duration_values)
         val continuousSec = continuousValues[continuousLabels.indexOf(spinnerContinuousDuration.text.toString()).coerceAtLeast(0)].toInt()
 
-        // 保存时 URL 若被清空，同步关闭运动报警开关（服务端空 URL 本就不发送，这里保持配置自洽）
-        if (etAlertUrl.text.toString().trim().isBlank()) {
-            prefs.edit().putBoolean("motion_alert_enabled", false).apply()
-            switchMotionAlert.isChecked = false
-        }
-
-        // YOLO 设置
-        val yoloConfidence = seekBarYoloConfidence.progress / 100f
-        val yoloIou = seekBarYoloIou.progress / 100f
         val yoloTargetClasses = dropdownTargetClasses.getSelectionSpec()
             .takeIf { it.isNotBlank() } ?: "person"
 
-        prefs.edit()
-            .putString("resolution", resolution)   // 保存纯字符串
-            .putInt("camera_facing", cameraFacing)  // 镜头：0=后置，1=前置
-            .putInt("fps", seekBarFps.progress)
-            .putInt("sensitivity", seekBarSensitivity.progress)
-            .putBoolean("boot_start", switchBoot.isChecked)
-            .putBoolean("motion_alert_enabled", switchMotionAlert.isChecked)
-            .putString("alert_url", etAlertUrl.text.toString().trim())
-            .putInt("alert_quiet", etAlertQuiet.text.toString().toIntOrNull() ?: 30)
-            .putString("monitor_start", etStartTime.text.toString().trim())
-            .putString("monitor_end", etEndTime.text.toString().trim())
-            .putString("http_user", etUsername.text.toString().trim())
-            .putString("http_pass", etPassword.text.toString().trim())
-            .putInt("motion_clip_sec", motionSec)
-            .putInt("continuous_segment_sec", continuousSec)
-            // YOLO 设置
-            .putBoolean("yolo_enabled", switchYoloEnable.isChecked)
-            .putBoolean("dark_boost", switchDarkBoost.isChecked)
-            .putFloat("yolo_confidence_threshold", yoloConfidence)
-            .putFloat("yolo_iou_threshold", yoloIou)
-            .putString("yolo_target_classes", yoloTargetClasses)
-            .apply()
+        // 统一走 Repository 校验 + 写入（跨字段约束如"URL 空关报警"在 Repository 内处理）
+        val result = SettingsRepository.apply(
+            this,
+            mapOf(
+                "resolution" to resolution,
+                "camera_facing" to cameraFacing,
+                "fps" to seekBarFps.progress,
+                "sensitivity" to seekBarSensitivity.progress,
+                "boot_start" to switchBoot.isChecked,
+                "motion_alert_enabled" to switchMotionAlert.isChecked,
+                "alert_url" to etAlertUrl.text.toString().trim(),
+                "alert_quiet" to (etAlertQuiet.text.toString().toIntOrNull() ?: 30),
+                "monitor_start" to etStartTime.text.toString().trim(),
+                "monitor_end" to etEndTime.text.toString().trim(),
+                "http_user" to etUsername.text.toString().trim(),
+                "http_pass" to etPassword.text.toString().trim(),
+                "motion_clip_sec" to motionSec,
+                "continuous_segment_sec" to continuousSec,
+                "yolo_enabled" to switchYoloEnable.isChecked,
+                "dark_boost" to switchDarkBoost.isChecked,
+                "yolo_confidence_threshold" to (seekBarYoloConfidence.progress / 100f),
+                "yolo_iou_threshold" to (seekBarYoloIou.progress / 100f),
+                "yolo_target_classes" to yoloTargetClasses
+            )
+        )
 
         persistSmbSettings()
 
+        if (!result.ok) {
+            val detail = result.errors.entries.joinToString("；") { "${it.key}: ${it.value}" }
+            ToastUtil.show(this, "部分设置未保存：$detail", longDuration = true)
+            return
+        }
         ToastUtil.show(this, "设置已保存")
-        // 发送广播通知服务重新加载
-        sendBroadcast(Intent("com.hpu.selfcammonitor.RELOAD_CONFIG").setPackage(packageName))
         finish()
     }
 

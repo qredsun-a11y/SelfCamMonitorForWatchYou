@@ -194,6 +194,103 @@ object SmbUploader {
         }
     }
 
+    // ===== 保留期清理 / 对账用：远程文件列举与删除 =====
+
+    /**
+     * 列出备份根目录下所有 mp4 相对路径。
+     * 目录结构固定为 base/yyyy/MM/dd/（见 uploadOnce），按固定层级遍历，
+     * 避免依赖 smbj 的 FileAttributes 目录判断。
+     */
+    fun listRemoteFiles(context: Context): List<String> {
+        val app = context.applicationContext
+        val config = readConfig(app)
+        if (!config.enabled || !config.isValid) return emptyList()
+        return try {
+            withShare(config) { share ->
+                val base = config.path.trim('/', '\\')
+                val out = mutableListOf<String>()
+                if (base.isBlank() || !share.folderExists(base)) return@withShare out.toList()
+                for (year in share.list(base)) {
+                    val yName = year.fileName
+                    if (yName == "." || yName == ".." || yName.length != 4) continue
+                    val yPath = "$base/$yName"
+                    if (!share.folderExists(yPath)) continue
+                    for (month in share.list(yPath)) {
+                        val mName = month.fileName
+                        if (mName == "." || mName == ".." || mName.length != 2) continue
+                        val mPath = "$yPath/$mName"
+                        if (!share.folderExists(mPath)) continue
+                        for (day in share.list(mPath)) {
+                            val dName = day.fileName
+                            if (dName == "." || dName == ".." || dName.length != 2) continue
+                            val dPath = "$mPath/$dName"
+                            if (!share.folderExists(dPath)) continue
+                            for (file in share.list(dPath)) {
+                                val fName = file.fileName
+                                if (fName.endsWith(".mp4", ignoreCase = true)) {
+                                    out.add("$dPath/$fName")
+                                }
+                            }
+                        }
+                    }
+                }
+                out.toList()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "列举远程文件失败: ${e.message ?: e.javaClass.simpleName}")
+            emptyList()
+        }
+    }
+
+    /** 删除单个远程文件；不存在视为成功（幂等） */
+    fun deleteRemote(context: Context, relativePath: String): Boolean {
+        return deleteRemoteBatch(context, listOf(relativePath))[relativePath] == true
+    }
+
+    /**
+     * 批量删除（单次连接，供清理器用）。返回每个路径是否删除成功。
+     */
+    fun deleteRemoteBatch(context: Context, paths: List<String>): Map<String, Boolean> {
+        if (paths.isEmpty()) return emptyMap()
+        val app = context.applicationContext
+        val config = readConfig(app)
+        if (!config.enabled || !config.isValid) return paths.associateWith { false }
+        return try {
+            withShare(config) { share ->
+                val result = mutableMapOf<String, Boolean>()
+                for (path in paths) {
+                    result[path] = try {
+                        if (share.fileExists(path)) {
+                            share.rm(path)
+                            Log.i(TAG, "已删除远程录像: $path")
+                        }
+                        true
+                    } catch (e: Exception) {
+                        Log.w(TAG, "删除远程录像失败: $path, ${e.message}")
+                        false
+                    }
+                }
+                result.toMap()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "批量删除远程文件失败: ${e.message ?: e.javaClass.simpleName}")
+            paths.associateWith { false }
+        }
+    }
+
+    /** 远程文件是否存在 */
+    fun fileExists(context: Context, relativePath: String): Boolean {
+        val app = context.applicationContext
+        val config = readConfig(app)
+        if (!config.enabled || !config.isValid) return false
+        return try {
+            withShare(config) { share -> share.fileExists(relativePath) }
+        } catch (e: Exception) {
+            Log.w(TAG, "检查远程文件失败: $relativePath, ${e.message}")
+            false
+        }
+    }
+
     /** 建立 SMB 连接并打开共享，lambda 结束后按逆序释放所有资源。 */
     private fun <T> withShare(config: Config, block: (DiskShare) -> T): T {
         val smbConfig = SmbConfig.builder()

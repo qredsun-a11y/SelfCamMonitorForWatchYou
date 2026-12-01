@@ -13,6 +13,8 @@
         tools:ignore="ForegroundServicesPolicy" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- 配置服务(WebService)常驻前台服务：仅本地 HTTP 服务，用 dataSync 类型 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" /> <!-- 别忘了唤醒锁 -->
     <uses-permission android:name="android.permission.INTERNET" /> <!-- 获取 WiFi IP -->
@@ -73,6 +75,12 @@
             android:name=".service.CameraService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone" />
+
+        <!-- 配置服务：8080 随 App 打开即常驻，与监控服务解耦 -->
+        <service
+            android:name=".service.WebService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <receiver
             android:name=".receiver.BootReceiver"

@@ -922,6 +922,25 @@
                     android:textColor="@color/text_secondary"
                     android:layout_marginTop="8dp" />
 
+                <!-- 应急入口：忘记 Web 配置页密码时，本地重置为首启改密流程 -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnResetWebPassword"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="重置 Web 配置页密码"
+                    android:textSize="14sp"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    app:cornerRadius="12dp"
+                    android:layout_marginTop="12dp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="仅当忘记 Web 配置页密码时使用；重置后访问 /setting 会要求重新设置新密码"
+                    android:textSize="12sp"
+                    android:textColor="@color/text_secondary"
+                    android:layout_marginTop="6dp" />
+
             </LinearLayout>
         </androidx.cardview.widget.CardView>
 

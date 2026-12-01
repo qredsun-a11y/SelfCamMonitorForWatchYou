@@ -75,8 +75,9 @@ class CameraService : LifecycleService() {
     private lateinit var wakeLock: PowerManager.WakeLock
     private var cameraProvider: ProcessCameraProvider? = null
 
-    private lateinit var mjpegStreamer: MJPEGStreamer
-    private lateinit var streamServer: StreamServer
+    // 进程级单例：与 WebService 共享同一实例，本服务负责推帧，WebService 负责网络读取。
+    // 不再随本服务 onDestroy 关闭，否则监控一停预览/HTTP 资源即被释放。
+    private val mjpegStreamer = MJPEGStreamer.INSTANCE
 
     // 混合检测器：帧差预检测 + YOLO 确认
     // 注意：必须在 onCreate() 中初始化（Service 构造期 this 尚未 attachBaseContext，
@@ -283,11 +284,8 @@ class CameraService : LifecycleService() {
         // 单线程编码循环：多线程并发编码无法保证完成顺序，会导致客户端帧乱序（画面回跳）；
         // 配合 pendingEncode 槽位，单线程 + 覆盖式投递天然保序且自带丢帧
         encodeExecutor = Executors.newSingleThreadExecutor()
-        mjpegStreamer = MJPEGStreamer()
         // 叠加框：每帧从检测器读一次快照，避免推流器反向依赖检测器
         mjpegStreamer.snapshotProvider = { hybridDetector.getDetectionSnapshot() }
-        streamServer = StreamServer(8080)
-        streamServer.setMJPEGStreamer(mjpegStreamer)
 
         createNotificationChannel()
         acquireWakeLock()
@@ -335,12 +333,7 @@ class CameraService : LifecycleService() {
         // 运动报警开关：默认关闭；仅在已配置报警 URL 时服务端才真正发送
         motionAlertEnabled = prefs.getBoolean("motion_alert_enabled", false)
 
-        // HTTP 认证（空白视为未配置，认证关闭）
-        streamServer.username = prefs.getString("http_user", null)?.takeIf { it.isNotBlank() }
-        streamServer.password = prefs.getString("http_pass", null)?.takeIf { it.isNotBlank() }
-
-        // 同步给 StreamServer
-        streamServer.isMjpegEnabled = mjpegEnabled
+        // HTTP 认证与推流开关由 WebService 独立读取 prefs 维护（8080 不再随本服务启停）。
 
         // 读取动作灵敏度（范围 0-50，数值越小越敏感；默认 15）
         val sensitivity = prefs.getInt("sensitivity", 15).coerceIn(0, 50)
@@ -448,18 +441,8 @@ class CameraService : LifecycleService() {
             configReceiverRegistered = true
         }
 
-        // HTTP 服务器已在运行时跳过：重复 start 会因端口被占用抛异常，进而触发 stopSelf 导致服务自杀
-        if (!streamServer.isAlive) {
-            try {
-                streamServer.start()
-                Log.d(TAG, "HTTP server started on port 8080")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to start HTTP server", e)
-                sendStatusBroadcast(false)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-        }
+        // HTTP 服务器（8080）已迁至 WebService，随 App 进程常驻，与本服务解耦：
+        // 本服务停止后 8080 仍可用（配置页可访问），预览页按推流状态显示离线。
 
         val ipAddress = getLocalIpAddress()
         val notification = buildNotification(ipAddress)
@@ -662,9 +645,9 @@ class CameraService : LifecycleService() {
         sendStatusBroadcast(false)  // 通知主界面更新状态（原实现停止时无广播，界面一直显示"运行中"）
         stopContinuousRecording()
         stopMotionRecording()
-        streamServer.stop()
-        // 关闭 MJPEG 推流：停掉所有客户端推送线程，避免线程与 Service 引用泄漏
-        if (::mjpegStreamer.isInitialized) mjpegStreamer.close()
+        // 不关闭 MJPEGStreamer：它是进程级单例，WebService 与本机预览仍可能读取。
+        // 只清理本服务持有的快照提供者，避免单例反向持有已销毁的服务。
+        mjpegStreamer.snapshotProvider = null
         cameraProvider?.unbindAll()
         cameraBound = false
         cameraExecutor.shutdown()

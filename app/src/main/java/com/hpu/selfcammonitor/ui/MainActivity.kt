@@ -29,7 +29,9 @@ import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.hpu.selfcammonitor.service.CameraService
+import com.hpu.selfcammonitor.service.WebService
 import com.hpu.selfcammonitor.utils.FileSizeFormatter
+import com.hpu.selfcammonitor.utils.SettingsRepository
 import com.hpu.selfcammonitor.utils.ToastUtil
 import com.hpu.selfcammonitor.R
 import com.hpu.selfcammonitor.ui.recordings.RecordingsActivity
@@ -55,8 +57,6 @@ class MainActivity : AppCompatActivity() {
 
     // 记录上次返回键按下的时间
     private var lastBackPressedTime = 0L
-
-    private val prefs by lazy { getSharedPreferences("camera_prefs", MODE_PRIVATE) }
 
     // 权限请求启动器（处理多个权限）
     private val requestPermissionLauncher =
@@ -122,6 +122,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        // 配置服务：HTTP(:8080) 随 App 打开即常驻，不依赖监控服务是否运行。
+        // 从前台 Activity 启动，可正常拉起前台服务。
+        startWebService()
+
         // 绑定视图
         tvIpAddress = findViewById(R.id.tvIpAddress)
         tvStatus = findViewById(R.id.tvStatus)
@@ -160,7 +164,7 @@ class MainActivity : AppCompatActivity() {
 
 
         // 恢复开关状态
-        switchMjpeg.isChecked = prefs.getBoolean("mjpeg_enabled", true)
+        switchMjpeg.isChecked = SettingsRepository.get(this, "mjpeg_enabled") as? Boolean ?: true
 
         // 启动按钮
         btnStart.setOnClickListener {
@@ -179,10 +183,7 @@ class MainActivity : AppCompatActivity() {
 
         // 开关监听：保存设置并通知服务
         switchMjpeg.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean("mjpeg_enabled", isChecked).apply()
-            val intent = Intent("com.hpu.selfcammonitor.RELOAD_CONFIG")
-            intent.setPackage(packageName)  // 显式广播：防系统过滤隐式广播
-            sendBroadcast(intent)
+            SettingsRepository.patch(this, "mjpeg_enabled", isChecked)
             // 查看画面按钮依赖推流产帧：开关切换时即时联动可见性
             btnPreview.visibility =
                 if (isChecked && CameraService.isRunning) View.VISIBLE else View.GONE
@@ -193,7 +194,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         // 加载保存的录像模式
-        val savedMode = prefs.getInt("record_mode", CameraService.Companion.MODE_PREVIEW_ONLY)
+        val savedMode = SettingsRepository.get(this, "record_mode") as? Int
+            ?: CameraService.Companion.MODE_PREVIEW_ONLY
         when (savedMode) {
             CameraService.Companion.MODE_CONTINUOUS -> {
                 switchContinuous.isChecked = true
@@ -282,12 +284,9 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    // 辅助方法：保存模式并发送广播
+    // 辅助方法：保存模式并发送广播（走 Repository 统一校验）
     private fun saveAndNotifyMode(mode: Int) {
-        prefs.edit().putInt("record_mode", mode).apply()
-        val intent = Intent("com.hpu.selfcammonitor.RELOAD_CONFIG")
-        intent.setPackage(packageName)  // 显式广播：防系统过滤隐式广播
-        sendBroadcast(intent)
+        SettingsRepository.patch(this, "record_mode", mode)
     }
 
     override fun onDestroy() {
@@ -337,6 +336,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- 服务控制 ----------
+    private fun startWebService() {
+        val intent = Intent(this, WebService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+
     private fun startCameraService() {
         val intent = Intent(this, CameraService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -392,7 +400,7 @@ class MainActivity : AppCompatActivity() {
 
         // 查看画面按钮：仅服务运行且 MJPEG 推流开启时显示（预览依赖编码循环产帧）
         btnPreview.visibility =
-            if (running && prefs.getBoolean("mjpeg_enabled", true)) View.VISIBLE else View.GONE
+            if (running && (SettingsRepository.get(this, "mjpeg_enabled") as? Boolean ?: true)) View.VISIBLE else View.GONE
 
         // 设置按钮背景色和文字颜色
         updateButtonAppearance(running)
